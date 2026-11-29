@@ -79,7 +79,11 @@ func loadConfig() Config {
 	}
 	listenAddr := os.Getenv("LISTEN_ADDR")
 	if listenAddr == "" {
-		listenAddr = ":8086"
+		if port := os.Getenv("PORT"); port != "" {
+			listenAddr = ":" + strings.TrimPrefix(port, ":")
+		} else {
+			listenAddr = ":8086"
+		}
 	}
 	dbHost := os.Getenv("DB_HOST")
 	if dbHost == "" {

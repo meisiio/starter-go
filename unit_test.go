@@ -83,12 +83,18 @@ func TestUnitValidExceptionStatuses(t *testing.T) {
 }
 
 func TestUnitLoadConfigDefaultsAndOverrides(t *testing.T) {
-	for _, k := range []string{"SERVICE_NAME", "LISTEN_ADDR", "DB_HOST"} {
+	for _, k := range []string{"SERVICE_NAME", "LISTEN_ADDR", "PORT", "DB_HOST"} {
 		t.Setenv(k, "")
 	}
 	cfg := loadConfig()
 	if cfg.ServiceName != "S6-RCN" || cfg.ListenAddr != ":8086" {
 		t.Errorf("unexpected defaults: %+v", cfg)
+	}
+
+	t.Setenv("PORT", "9090")
+	cfg = loadConfig()
+	if cfg.ListenAddr != ":9090" {
+		t.Errorf("PORT fallback failed: %+v", cfg)
 	}
 
 	t.Setenv("LISTEN_ADDR", "0.0.0.0:8086")
