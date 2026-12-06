@@ -3,9 +3,11 @@ module example.com/softwarelab/starter
 go 1.26.0
 
 require (
+	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/getkin/kin-openapi v0.153.0
 	github.com/google/uuid v1.6.0
 	github.com/lib/pq v1.12.3
+	github.com/rabbitmq/amqp091-go v1.17.0
 	github.com/swaggo/swag v1.16.6
 )
 
