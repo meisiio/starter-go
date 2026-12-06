@@ -34,4 +34,18 @@ Legend: **U** unit, **A** API (httptest, no DB), **I** integration (real Postgre
 | T27 | S2 client (stub) | neighbour down | connection refused | `ErrServiceUnavailable` | ✔ | S | `TestStubNeighborDownIsServiceUnavailable` | ✅ |
 | T28 | S2 client (real) | neighbour success | real `journal-entries?limit=1` | 200, parseable | | C | `TestContractNeighborJournalEntriesSuccess` | ✅ (skipped without `NEIGHBOR_BASE_URL`) |
 | T29 | S2 client (real) | neighbour error | `from=not-a-date` | 400 problem+json with title/status/code | ✔ | C | `TestContractNeighborErrorIsProblemDetails` | ✅ (skipped without `NEIGHBOR_BASE_URL`) |
-| T30 | POST /api/v1/reconciliations/jobs | trigger a job | POST | 201 + job body | | A/I | ✅ (needs the real job logic, see backlog S6-01) | ✅ |
+| T30 | POST /api/v1/reconciliations/jobs | trigger a job | POST | 201 + job body | | A/I | `TestAPITriggerJobCreatesAndStoresJob` | ✅ |
+| T31 | POST /api/v1/reconciliation-runs | fault injection: slow upstream (3s) | delayed mock S2 | 504 `UPSTREAM_TIMEOUT` within deadline, ≤ 3 attempts | ✔ | A/S | `TestFaultInjectionSlowUpstreamReturns504WithinDeadline` | ✅ |
+| T32 | GET /api/v1/ledger/trial-balance | fault injection: 503 upstream | mock S2 returning 503 | 503 `SERVICE_UNAVAILABLE` within deadline, 3 attempts | ✔ | A/S | `TestFaultInjection503UpstreamReturns503WithinDeadline` | ✅ |
+| T33 | S5 client | 4xx never retried | mock S5 returning 400 | 1 attempt only | ✔ | U/S | `TestFaultInjection4xxIsNeverRetried` | ✅ |
+| T34 | S5 client | transient 503 recovery | 503 then 200 | succeeds on attempt 2 | | U/S | `TestFaultInjectionTransientRecoveryOnRetry` | ✅ |
+| T35 | resilientDo | POST retry guard | POST without/with `Idempotency-Key` | 1 attempt without key; 3 attempts with fixed key | ✔ | U | `TestUnitPostRetryRequiresIdempotencyKey` | ✅ |
+| T36 | S2/S3/S5 config | env timeout overrides | `LEDGER/PAYMENT/SETTLEMENT_TIMEOUT_MS` | configured durations applied | | U | `TestUnitUpstreamTimeoutsReadFromEnv` | ✅ |
+| T37 | POST /api/v1/reconciliation-runs | idempotency first request | `Idempotency-Key` + body | 201, 1 job + 1 key stored | | I | `TestIdempotencyFirstRequestCreatesOneEffect` | ✅ |
+| T38 | POST /api/v1/reconciliation-runs | idempotency repeat same body | same key + semantically equal body | identical 201 job ID, still 1 DB row | ✔ | I | `TestIdempotencyRepeatSameKeySameBodyReturnsSameResponseAndOneEffect` | ✅ |
+| T39 | POST /api/v1/reconciliation-runs | idempotency key reused | same key + different body | 409 `IDEMPOTENCY_KEY_REUSED`, still 1 DB row | ✔ | I | `TestIdempotencySameKeyDifferentBodyReturns409Reused` | ✅ |
+| T40 | POST /api/v1/reconciliation-runs | idempotency concurrency race | 5 concurrent requests, same key | all get identical job ID, strictly 1 DB row | ✔ | I | `TestIdempotencyConcurrentRequestsCreateOnlyOneEffect` | ✅ |
+| T41 | Transactional Outbox | atomicity & rollback | commit & rollback tx | rollback leaves 0 exceptions & 0 outbox; commit writes both | ✔ | I | `TestOutboxExceptionAndOutboxCommitAtomicallyAndRollbackTogether` | ✅ |
+| T42 | Transactional Outbox | RCN-NFR-02 dedup on re-run | 2 runs over same window, diff keys | strictly 1 exception & 1 `ExceptionOpened` outbox row + relay delivery | ✔ | I | `TestOutboxRerunSameWindowEmitsOnlyOneEventPerDiscrepancy` | ✅ |
+| T43 | POST /api/v1/reconciliation-runs | RCN-NFR-03 S5 unavailable | S2 up, S5 down | 201 with `status: PARTIAL` | ✔ | I | `TestReconciliationPartialStatusWhenS5Unavailable` | ✅ |
+| T44 | EventEnvelope | schema compliance | `BuildExceptionOpenedEnvelope` | matches `event-envelope.schema.json` with no extra fields | | U | `TestUnitEventEnvelopeMatchesLabBankSchema` | ✅ |

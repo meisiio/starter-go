@@ -47,6 +47,7 @@ jobs:
       - name: Apply schema and run tests
         env:
           DATABASE_URL: postgres://labbank:password@localhost:5432/labbank_test?sslmode=disable
+          TEST_DATABASE_URL: postgres://labbank:password@localhost:5432/labbank_test?sslmode=disable
           DB_HOST: localhost
           DB_PORT: 5432
           DB_USER: labbank
@@ -79,7 +80,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -91,6 +92,9 @@ jobs:
 
       - name: Typecheck
         run: npx tsc --noEmit -p tsconfig.app.json
+
+      - name: Unit & Component Tests
+        run: npm test
 
       - name: Build
         run: npm run build

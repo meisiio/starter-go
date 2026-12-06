@@ -17,7 +17,47 @@ services:
       timeout: 3s
       retries: 10
 
-  # S6-RCN itself: `docker compose up --build` starts the service, PostgreSQL and seeds the data.
+  rabbitmq:
+    image: ${RABBITMQ_IMAGE:-rabbitmq:3.13-management}
+    container_name: labbank-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Local neighbor stubs for Session 9 fault-injection scenarios (override URLs to point to real GHCR images).
+  s2-stub:
+    build: ./stubs
+    container_name: labbank-s2-stub
+    environment:
+      STUB_SERVICE: S2
+      PORT: "8082"
+    ports:
+      - "8082:8082"
+
+  s3-stub:
+    build: ./stubs
+    container_name: labbank-s3-stub
+    environment:
+      STUB_SERVICE: S3
+      PORT: "8083"
+    ports:
+      - "8083:8083"
+
+  s5-stub:
+    build: ./stubs
+    container_name: labbank-s5-stub
+    environment:
+      STUB_SERVICE: S5
+      PORT: "8085"
+    ports:
+      - "8085:8085"
+
+  # S6-RCN itself: `docker compose up --build` starts S6, PostgreSQL, RabbitMQ, and stubs.
   rcn:
     build: .
     container_name: labbank-s6-rcn
@@ -25,21 +65,29 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     environment:
       SERVICE_NAME: S6-RCN
-      LISTEN_ADDR: 0.0.0.0:8086        # reachable from other machines (neighbour team / bonus part)
+      LISTEN_ADDR: 0.0.0.0:8086
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_USER: ${DB_USER:-admin}
       DB_PASSWORD: ${DB_PASSWORD:-password}
       DB_NAME: ${DB_NAME:-labbank_reconciliation}
       DB_SSLMODE: disable
-      S2_LEDGER_BASE_URL: ${S2_LEDGER_BASE_URL:-http://host.docker.internal:8082}
+      S2_LEDGER_BASE_URL: ${S2_LEDGER_BASE_URL:-http://s2-stub:8082}
+      S3_PAYMENT_BASE_URL: ${S3_PAYMENT_BASE_URL:-http://s3-stub:8083}
+      S5_SETTLEMENT_BASE_URL: ${S5_SETTLEMENT_BASE_URL:-http://s5-stub:8085}
+      LEDGER_TIMEOUT_MS: ${LEDGER_TIMEOUT_MS:-800}
+      PAYMENT_TIMEOUT_MS: ${PAYMENT_TIMEOUT_MS:-800}
+      SETTLEMENT_TIMEOUT_MS: ${SETTLEMENT_TIMEOUT_MS:-800}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
+      OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-500}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "8086:8086"
 
 volumes:
-  # No longer "external": a fresh clone can run `docker compose up --build` without a manual `docker volume create`.
   labbank_pgdata:
