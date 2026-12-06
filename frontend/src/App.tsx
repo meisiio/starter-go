@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type FormEvent } from 'react';
 import './App.css';
 import { api } from './api/client';
 import { ProblemAlert } from './ProblemAlert';
@@ -36,6 +36,37 @@ interface ExceptionItem {
   created_at: string;
 }
 
+interface ReconciliationRunData {
+  id: string;
+  status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'FAILED';
+  from_time: string;
+  to_time: string;
+  matched_count: number;
+  discrepancy_count: number;
+  total_amount_reconciled: Money;
+  created_at: string;
+  completed_at?: string | null;
+  error_message?: string | null;
+}
+
+interface UncertainOutcome {
+  status?: number;
+  code?: string;
+  correlationId?: string;
+  message: string;
+}
+
+type ReconciliationScope = 'ALL' | 'SATNA' | 'PAYA' | 'INTERNAL';
+
+function createInitialWindow() {
+  const now = new Date();
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  return {
+    from: yesterday.toISOString(),
+    to: now.toISOString(),
+  };
+}
+
 export default function App() {
   const [health, setHealth] = useState<HealthData | null>(null);
   const [healthLoading, setHealthLoading] = useState<boolean>(false);
@@ -48,9 +79,21 @@ export default function App() {
 
   const [exceptions, setExceptions] = useState<ExceptionItem[]>([]);
   const [loadingExceptions, setLoadingExceptions] = useState<boolean>(false);
-  const [reconciling, setReconciling] = useState<boolean>(false);
-
   const [listProblem, setListProblem] = useState<Problem | null>(null);
+
+  // Session 9 (Section 6): Reconciliation form state with stable Idempotency-Key per form instance.
+  const [initialWindow] = useState(() => createInitialWindow());
+  const [fromTime, setFromTime] = useState<string>(initialWindow.from);
+  const [toTime, setToTime] = useState<string>(initialWindow.to);
+  const [scope, setScope] = useState<ReconciliationScope>('ALL');
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
+
+  const [reconciling, setReconciling] = useState<boolean>(false);
+  const [lastRun, setLastRun] = useState<ReconciliationRunData | null>(null);
+  const [recentRuns, setRecentRuns] = useState<ReconciliationRunData[]>([]);
+  const [checkingStatus, setCheckingStatus] = useState<boolean>(false);
+  const [runUncertain, setRunUncertain] = useState<UncertainOutcome | null>(null);
+  const [runProblem, setRunProblem] = useState<Problem | null>(null);
 
   // Fetch /health (GEN-10)
   const fetchHealth = async () => {
@@ -65,8 +108,8 @@ export default function App() {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
       }
       setHealth(data as HealthData);
-    } catch (err: any) {
-      setHealthError(err.message || 'Failed to fetch /health');
+    } catch (err: unknown) {
+      setHealthError(err instanceof Error ? err.message : 'Failed to fetch /health');
     } finally {
       setHealthLoading(false);
     }
@@ -82,8 +125,8 @@ export default function App() {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
       }
       setReady(data as ReadyData);
-    } catch (err: any) {
-      setReadyError(err.message || 'Failed to fetch /ready');
+    } catch (err: unknown) {
+      setReadyError(err instanceof Error ? err.message : 'Failed to fetch /ready');
     } finally {
       setReadyLoading(false);
     }
@@ -93,7 +136,6 @@ export default function App() {
   const fetchExceptions = async () => {
     setLoadingExceptions(true);
     try {
-
       const { data, error } = await api.GET('/api/v1/exceptions', { params: { query: { limit: 50 } } });
       if (error) {
         setListProblem(error as Problem);
@@ -102,7 +144,6 @@ export default function App() {
       }
       setListProblem(null);
       setExceptions((data?.items ?? []) as ExceptionItem[]);
-
     } catch (err) {
       console.error('Failed to load exceptions', err);
     } finally {
@@ -110,23 +151,92 @@ export default function App() {
     }
   };
 
-  // Trigger reconciliation job
-  const handleRunReconciliation = async () => {
-    setReconciling(true);
+  // Re-check persisted reconciliation runs (used after 503/504 uncertain response)
+  const handleCheckRunStatus = async () => {
+    setCheckingStatus(true);
     try {
-      const { response } = await api.POST('/api/v1/reconciliations/jobs', {
-        params: { header: { 'Idempotency-Key': crypto.randomUUID() } },
+      const { data, response } = await api.GET('/api/v1/reconciliation-runs');
+      if (response.ok && data?.items) {
+        const items = data.items as ReconciliationRunData[];
+        setRecentRuns(items);
+        if (items.length > 0) {
+          setLastRun(items[0]);
+          setRunUncertain(null);
+        }
+      }
+      await fetchExceptions();
+    } catch (err) {
+      console.error('Unable to refresh reconciliation run status', err);
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
+
+  // Reset form for a brand-new reconciliation run -> generates a fresh Idempotency-Key.
+  const handleNewForm = () => {
+    const win = createInitialWindow();
+    setFromTime(win.from);
+    setToTime(win.to);
+    setScope('ALL');
+    setIdempotencyKey(crypto.randomUUID());
+    setLastRun(null);
+    setRunUncertain(null);
+    setRunProblem(null);
+  };
+
+  // Submit reconciliation run with the form's stable Idempotency-Key.
+  const handleRunReconciliation = async (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    if (reconciling) return;
+
+    setReconciling(true);
+    setRunProblem(null);
+    setRunUncertain(null);
+
+    try {
+      const { data, error, response } = await api.POST('/api/v1/reconciliation-runs', {
+        params: { header: { 'Idempotency-Key': idempotencyKey } },
         body: {
-          from_time: new Date(Date.now() - 86400000).toISOString(),
-          to_time: new Date().toISOString(),
-          scope: 'ALL',
+          from_time: fromTime,
+          to_time: toTime,
+          scope,
         },
       });
-      if (response.ok) {
-        await fetchExceptions();
+
+      // Session 9 (Section 6): 503 and 504 mean "outcome not yet known", never "Failed".
+      if (response.status === 503 || response.status === 504) {
+        const prob = error as Problem | undefined;
+        setRunUncertain({
+          status: response.status,
+          code: prob?.code,
+          correlationId: prob?.correlation_id,
+          message:
+            'The outcome is not yet known because an upstream service timed out or was temporarily unavailable. Check the run status before assuming anything went wrong, or safely retry this same form.',
+        });
+        return;
       }
-    } catch (err) {
-      console.error('Failed to run reconciliation', err);
+
+      if (!response.ok || error) {
+        setRunProblem(
+          (error as Problem) ?? {
+            title: `Request error (${response.status})`,
+            status: response.status,
+            detail: response.statusText,
+          },
+        );
+        return;
+      }
+
+      if (data) {
+        setLastRun(data as ReconciliationRunData);
+      }
+      await fetchExceptions();
+    } catch {
+      // Network interruption / timeout -> outcome is uncertain, never show as "Failed".
+      setRunUncertain({
+        message:
+          'The connection dropped before a response arrived, so the outcome is not yet known. Check status to see whether the reconciliation run completed, or retry safely using this same form.',
+      });
     } finally {
       setReconciling(false);
     }
@@ -140,6 +250,20 @@ export default function App() {
 
   const formatRials = (num: number) => {
     return new Intl.NumberFormat('fa-IR').format(num) + ' ریال';
+  };
+
+  const statusBadgeClass = (status: ReconciliationRunData['status']) => {
+    switch (status) {
+      case 'COMPLETED':
+        return 'badge badge-success';
+      case 'PARTIAL':
+        return 'badge badge-warning';
+      case 'PENDING':
+      case 'RUNNING':
+        return 'badge badge-info';
+      default:
+        return 'badge badge-error';
+    }
   };
 
   return (
@@ -213,7 +337,7 @@ export default function App() {
 
       {/* Main Grid: Health Check & Database Readiness */}
       <section className="dashboard-grid">
-        {/* GET /health Card (Requirement 3.4 & Deliverable 5) */}
+        {/* GET /health Card */}
         <div className="card glass-panel" id="health-card">
           <div className="card-header">
             <h2 className="card-title">
@@ -326,7 +450,7 @@ export default function App() {
         </div>
       </section>
 
-      {/* Reconciliation Exceptions Management */}
+      {/* Reconciliation Run Form & Exceptions Management */}
       <section className="card glass-panel" id="exceptions-section">
         <div className="card-header">
           <div>
@@ -335,19 +459,141 @@ export default function App() {
               Financial Discrepancy & Exceptions Management
             </h2>
             <p style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
-              Automated reconciliation matches records between Ledger (S2) and Settlement Gateway (S5).
+              Automated reconciliation matches records across Ledger (S2), Payment (S3), and Settlement Gateway (S5).
             </p>
           </div>
 
           <button
-            id="btn-run-reconciliation"
-            className="btn-primary"
-            onClick={handleRunReconciliation}
+            type="button"
+            id="btn-new-reconciliation-form"
+            className="btn-secondary"
+            onClick={handleNewForm}
             disabled={reconciling}
           >
-            {reconciling ? <div className="spinner"></div> : '⚡ Run Reconciliation'}
+            🆕 New Form
           </button>
         </div>
+
+        {/* Idempotent Reconciliation Form (Session 9 Section 6) */}
+        <form className="reconciliation-form" id="reconciliation-form" onSubmit={handleRunReconciliation}>
+          <div className="form-grid">
+            <label className="form-field">
+              <span>From (UTC ISO-8601)</span>
+              <input
+                type="text"
+                value={fromTime}
+                onChange={(e) => setFromTime(e.target.value)}
+                disabled={reconciling}
+              />
+            </label>
+            <label className="form-field">
+              <span>To (UTC ISO-8601)</span>
+              <input
+                type="text"
+                value={toTime}
+                onChange={(e) => setToTime(e.target.value)}
+                disabled={reconciling}
+              />
+            </label>
+            <label className="form-field">
+              <span>Scope</span>
+              <select
+                value={scope}
+                onChange={(e) => setScope(e.target.value as ReconciliationScope)}
+                disabled={reconciling}
+              >
+                <option value="ALL">ALL</option>
+                <option value="SATNA">SATNA</option>
+                <option value="PAYA">PAYA</option>
+                <option value="INTERNAL">INTERNAL</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="form-footer">
+            <div className="idempotency-hint">
+              <span>Idempotency-Key:</span>{' '}
+              <code data-testid="form-idempotency-key">{idempotencyKey}</code>
+            </div>
+
+            <div className="form-actions">
+              <button
+                type="button"
+                id="btn-check-run-status"
+                className="btn-secondary"
+                onClick={handleCheckRunStatus}
+                disabled={checkingStatus}
+              >
+                {checkingStatus ? 'Checking...' : '🔎 Check Status'}
+              </button>
+              <button
+                type="submit"
+                id="btn-run-reconciliation"
+                className="btn-primary"
+                disabled={reconciling}
+              >
+                {reconciling ? <div className="spinner"></div> : '⚡ Run Reconciliation'}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        {/* Uncertain outcome panel for 503/504 (never says "Failed") */}
+        {runUncertain && (
+          <div className="status-banner status-banner-uncertain" data-testid="run-uncertain-notice" role="status">
+            <div>
+              <strong>Result is not yet known{runUncertain.status ? ` (HTTP ${runUncertain.status})` : ''}</strong>
+              <p>{runUncertain.message}</p>
+              {(runUncertain.code || runUncertain.correlationId) && (
+                <small>
+                  {runUncertain.code && <span>Code: {runUncertain.code}</span>}
+                  {runUncertain.correlationId && <span> · Correlation ID: {runUncertain.correlationId}</span>}
+                </small>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleCheckRunStatus}
+              disabled={checkingStatus}
+            >
+              {checkingStatus ? 'Checking...' : 'Check Status Again'}
+            </button>
+          </div>
+        )}
+
+        {/* Explicit 4xx / conflict problem alert (e.g. 409 IDEMPOTENCY_KEY_REUSED) */}
+        <ProblemAlert problem={runProblem} />
+
+        {/* Run status card: PARTIAL and intermediate states are displayed as statuses, not errors */}
+        {lastRun && (
+          <div className="status-banner status-banner-info" data-testid="run-status-card" role="status">
+            <div>
+              <div className="status-banner-title">
+                <strong>Latest Reconciliation Run</strong>
+                <span className={statusBadgeClass(lastRun.status)} data-testid="run-status-badge">
+                  {lastRun.status}
+                </span>
+              </div>
+              <p>
+                Run <code className="text-mono">{lastRun.id}</code> — Matched: {lastRun.matched_count}, Discrepancies:{' '}
+                {lastRun.discrepancy_count}
+              </p>
+              {lastRun.status === 'PARTIAL' && (
+                <p className="status-subtext">
+                  Partial reconciliation completed while one or more upstream sources were unavailable (RCN-NFR-03).
+                  {lastRun.error_message ? ` (${lastRun.error_message})` : ''}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {recentRuns.length > 1 && (
+          <div className="recent-runs-note">
+            Loaded {recentRuns.length} recent reconciliation runs from server.
+          </div>
+        )}
 
         <div className="table-responsive">
           <ProblemAlert problem={listProblem} />

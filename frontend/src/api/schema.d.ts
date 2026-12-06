@@ -44,27 +44,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/reconciliations/jobs": {
+    "/api/v1/reconciliation-runs": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * List recent reconciliation runs
+         * @description Returns recent reconciliation runs so callers can inspect status after uncertain responses (503/504).
+         */
+        get: operations["listReconciliationRuns"];
         put?: never;
         /**
-         * Trigger reconciliation job
-         * @description Executes an automated reconciliation job comparing internal ledger entries (S2) against external settlement clearing logs (S5) for a specified date/time window.
+         * Trigger reconciliation run
+         * @description Executes an automated reconciliation run comparing internal ledger entries (S2), payment transfers (S3), and external settlement clearing reports (S5). Supports Idempotency-Key (GEN-07) and records PARTIAL status when one source is unavailable (RCN-NFR-03).
          */
-        post: operations["createReconciliationJob"];
+        post: operations["createReconciliationRun"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v1/reconciliations/jobs/{id}": {
+    "/api/v1/reconciliation-runs/{id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -72,10 +76,30 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get reconciliation job details
-         * @description Retrieves the status, execution summary, and discrepancy counts for a specific job.
+         * Get reconciliation run details
+         * @description Retrieves the status, counts, and summary for a specific reconciliation run.
          */
-        get: operations["getReconciliationJob"];
+        get: operations["getReconciliationRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/{id}/exceptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get discrepancies and exceptions for an account
+         * @description Returns all recorded financial discrepancies and exceptions associated with a specific bank account. This is the mandatory loop endpoint consumed by Service 1 (Customer & Account Management - S1-ACC).
+         */
+        get: operations["getAccountExceptions"];
         put?: never;
         post?: never;
         delete?: never;
@@ -92,8 +116,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List discrepancies and exceptions
-         * @description Returns a paginated list of exceptions/discrepancies discovered during reconciliation, oldest first (created_at, id). GEN-09 cursor pagination.
+         * List all discrepancies and exceptions
+         * @description Returns a paginated list of exceptions/discrepancies discovered during reconciliation (GEN-09 cursor pagination). Used by back-office auditors and administrators.
          */
         get: operations["listExceptions"];
         put?: never;
@@ -144,6 +168,50 @@ export interface paths {
         patch: operations["resolveException"];
         trace?: never;
     };
+    "/api/v1/reconciliations/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List recent reconciliation jobs
+         * @description Legacy alias for GET /api/v1/reconciliation-runs.
+         */
+        get: operations["listReconciliationJobs"];
+        put?: never;
+        /**
+         * Trigger reconciliation job
+         * @description Executes an automated reconciliation job comparing internal ledger entries (S2) against external settlement clearing logs (S5) for a specified date/time window.
+         */
+        post: operations["createReconciliationJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reconciliations/jobs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get reconciliation job details
+         * @description Retrieves the status, execution summary, and discrepancy counts for a specific job.
+         */
+        get: operations["getReconciliationJob"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -189,6 +257,7 @@ export interface components {
             to_time: string;
             /**
              * @default ALL
+             * @example ALL
              * @enum {string}
              */
             scope: "ALL" | "SATNA" | "PAYA" | "INTERNAL";
@@ -203,20 +272,37 @@ export interface components {
              * @example COMPLETED
              * @enum {string}
              */
-            status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
-            /** Format: date-time */
+            status: "PENDING" | "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED";
+            /**
+             * Format: date-time
+             * @example 2026-10-24T00:00:00Z
+             */
             from_time: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @example 2026-10-24T23:59:59Z
+             */
             to_time: string;
             /** @example 1420 */
             matched_count: number;
             /** @example 3 */
             discrepancy_count: number;
             total_amount_reconciled: components["schemas"]["Money"];
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @example 2026-10-25T01:00:00Z
+             */
             created_at: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @example 2026-10-25T01:05:30Z
+             */
             completed_at?: string | null;
+            /** @example Partial reconciliation: unavailable upstream(s): S5-STL */
+            error_message?: string | null;
+        };
+        ReconciliationJobListResponse: {
+            items: components["schemas"]["ReconciliationJob"][];
         };
         DiscrepancyException: {
             /**
@@ -224,8 +310,17 @@ export interface components {
              * @example 0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11
              */
             id: string;
-            /** Format: uuid */
-            job_id?: string;
+            /**
+             * Format: uuid
+             * @example 0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11
+             */
+            job_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Bank account UUID associated with this discrepancy (consumed by S1)
+             * @example 0192a7d1-0001-7000-8000-00000000a001
+             */
+            account_id: string;
             /** @example TX-20261025-998811 */
             transaction_reference?: string;
             /**
@@ -243,16 +338,21 @@ export interface components {
             difference_amount: components["schemas"]["Money"];
             /** @example Discrepancy between Ledger (25,000,000 IRR) and Gateway Settlement (24,500,000 IRR) */
             description: string;
+            /** @example Under investigation by backoffice team. */
             resolution_notes?: string | null;
+            /** @example auditor_reza */
             resolved_by?: string | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @example 2026-10-25T01:05:00Z
+             */
             created_at: string;
         };
         ExceptionListResponse: {
             items: components["schemas"]["DiscrepancyException"][];
             /**
              * @description Cursor token for the next page (GEN-09)
-             * @example eyJjcmVhdGVkX2F0IjoiMjAyNi0xMC0yNVQxNDo1MTozMC4xMjM0NTZaIiwiaWQiOiIwMTkyYTdlNC02YjFkLTdjM2UtOWE0MS0yZjVkOGUwYjdjMTEifQ
+             * @example eyJjcmVhdGVkX2F0IjoiMjAyNi0xMC0yNFQxMjoyMDowMFoiLCJpZCI6IjAxOTJhN2U0LTZiMWQtN2MzZS05YTQxLTJmNWQ4ZTBiN2MxMSJ9
              */
             next_cursor?: string | null;
         };
@@ -261,7 +361,7 @@ export interface components {
              * @example RESOLVED
              * @enum {string}
              */
-            action: "RESOLVED" | "REJECTED" | "ADJUSTED";
+            action: "RESOLVED" | "DISMISSED" | "ADJUSTED";
             /** @example Verified with clearing bank statement; manual adjustment scheduled. */
             notes: string;
             /** @example financial_auditor_01 */
@@ -331,6 +431,15 @@ export interface operations {
                     "application/json": components["schemas"]["HealthResponse"];
                 };
             };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
         };
     };
     getReady: {
@@ -362,7 +471,39 @@ export interface operations {
             };
         };
     };
-    createReconciliationJob: {
+    listReconciliationRuns: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recent reconciliation runs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconciliationJobListResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    createReconciliationRun: {
         parameters: {
             query?: never;
             header?: {
@@ -380,7 +521,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Reconciliation job created and started */
+            /** @description Reconciliation run created (COMPLETED or PARTIAL) */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -389,7 +530,7 @@ export interface operations {
                     "application/json": components["schemas"]["ReconciliationJob"];
                 };
             };
-            /** @description Validation error */
+            /** @description Validation error or invalid date window */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -398,8 +539,26 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Conflict or reused idempotency key with different payload */
+            /** @description Conflict or reused Idempotency-Key with different payload (IDEMPOTENCY_KEY_REUSED) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream dependency unavailable (SERVICE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream dependency timed out (UPSTREAM_TIMEOUT) */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -409,7 +568,7 @@ export interface operations {
             };
         };
     };
-    getReconciliationJob: {
+    getReconciliationRun: {
         parameters: {
             query?: never;
             header?: {
@@ -417,14 +576,14 @@ export interface operations {
                 "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
             };
             path: {
-                /** @description Unique UUID of the reconciliation job */
+                /** @description Reconciliation run UUID */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Reconciliation job found */
+            /** @description Reconciliation run found */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -433,8 +592,77 @@ export interface operations {
                     "application/json": components["schemas"]["ReconciliationJob"];
                 };
             };
-            /** @description Job not found */
+            /** @description Invalid UUID format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Run not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getAccountExceptions: {
+        parameters: {
+            query?: {
+                /** @description Optional filter by exception status */
+                status?: "OPEN" | "UNDER_REVIEW" | "RESOLVED" | "DISMISSED";
+                /** @description Maximum number of records to return (maximum 200) */
+                limit?: number;
+                /** @description Opaque pagination cursor (GEN-09) */
+                cursor?: string;
+            };
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path: {
+                /** @description Bank account UUID from Service 1 (S1-ACC) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of exceptions recorded for the account */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExceptionListResponse"];
+                };
+            };
+            /** @description Invalid account UUID format or invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Account not found or has no recorded record */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -447,11 +675,11 @@ export interface operations {
     listExceptions: {
         parameters: {
             query?: {
-                /** @description Filter by exception status (OPEN, UNDER_REVIEW, RESOLVED, DISMISSED) */
+                /** @description Filter by exception status */
                 status?: "OPEN" | "UNDER_REVIEW" | "RESOLVED" | "DISMISSED";
-                /** @description Maximum number of records to return (default 50). Values above 200 are rejected with 400. */
+                /** @description Maximum number of records to return (maximum 200) */
                 limit?: number;
-                /** @description Opaque cursor (base64url of created_at and id). Use next_cursor of the previous page. */
+                /** @description Cursor for pagination (ID/timestamp of last seen record) */
                 cursor?: string;
             };
             header?: {
@@ -472,8 +700,17 @@ export interface operations {
                     "application/json": components["schemas"]["ExceptionListResponse"];
                 };
             };
-            /** @description limit above 200 or not a positive integer, unknown status, or invalid cursor */
+            /** @description Invalid filter or cursor parameter */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -507,8 +744,26 @@ export interface operations {
                     "application/json": components["schemas"]["DiscrepancyException"];
                 };
             };
+            /** @description Invalid exception UUID format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
             /** @description Exception not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -528,6 +783,7 @@ export interface operations {
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
+                /** @description Exception UUID to resolve */
                 id: string;
             };
             cookie?: never;
@@ -547,8 +803,185 @@ export interface operations {
                     "application/json": components["schemas"]["DiscrepancyException"];
                 };
             };
+            /** @description Validation error or invalid payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
             /** @description Exception not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Conflict, exception already resolved, or reused idempotency key */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    listReconciliationJobs: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recent reconciliation jobs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconciliationJobListResponse"];
+                };
+            };
+        };
+    };
+    createReconciliationJob: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                /** @description Client-provided idempotency key for safe retries (GEN-07) */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CreateReconciliationRequest"];
+            };
+        };
+        responses: {
+            /** @description Reconciliation job created and completed (or PARTIAL) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconciliationJob"];
+                };
+            };
+            /** @description Validation error or invalid date window */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Conflict or reused idempotency key with different payload */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream dependency unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream dependency timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getReconciliationJob: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path: {
+                /** @description Unique UUID of the reconciliation job */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Reconciliation job found */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconciliationJob"];
+                };
+            };
+            /** @description Invalid job UUID format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Job not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

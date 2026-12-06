@@ -58,13 +58,35 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
 
-  /api/v1/reconciliations/jobs:
+  /api/v1/reconciliation-runs:
+    get:
+      summary: List recent reconciliation runs
+      description: Returns recent reconciliation runs so callers can inspect status after uncertain responses (503/504).
+      operationId: listReconciliationRuns
+      tags:
+        - Reconciliation
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+      responses:
+        '200':
+          description: Recent reconciliation runs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationJobListResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
     post:
-      summary: Trigger reconciliation job
+      summary: Trigger reconciliation run
       description: >
-        Executes an automated reconciliation job comparing internal ledger entries (S2)
-        against external settlement clearing logs (S5) for a specified date/time window.
-      operationId: createReconciliationJob
+        Executes an automated reconciliation run comparing internal ledger entries (S2),
+        payment transfers (S3), and external settlement clearing reports (S5).
+        Supports Idempotency-Key (GEN-07) and records PARTIAL status when one source is unavailable (RCN-NFR-03).
+      operationId: createReconciliationRun
       tags:
         - Reconciliation
       parameters:
@@ -78,21 +100,67 @@ paths:
               $ref: '#/components/schemas/CreateReconciliationRequest'
       responses:
         '201':
-          description: Reconciliation job created and started
+          description: Reconciliation run created (COMPLETED or PARTIAL)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReconciliationJob'
         '400':
-          description: Validation error
+          description: Validation error or invalid date window
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '409':
-          description: Conflict or reused idempotency key with different payload
+          description: Conflict or reused Idempotency-Key with different payload (IDEMPOTENCY_KEY_REUSED)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '503':
-          description: Service dependency unavailable
+          description: Upstream dependency unavailable (SERVICE_UNAVAILABLE)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '504':
+          description: Upstream dependency timed out (UPSTREAM_TIMEOUT)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/reconciliation-runs/{id}:
+    get:
+      summary: Get reconciliation run details
+      description: Retrieves the status, counts, and summary for a specific reconciliation run.
+      operationId: getReconciliationRun
+      tags:
+        - Reconciliation
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - name: id
+          in: path
+          required: true
+          description: Reconciliation run UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Reconciliation run found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationJob'
+        '400':
+          description: Invalid UUID format
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Run not found
           content:
             application/problem+json:
               schema:
@@ -327,6 +395,21 @@ paths:
                 $ref: '#/components/schemas/ProblemDetails'
 
   /api/v1/reconciliations/jobs:
+    get:
+      summary: List recent reconciliation jobs
+      description: Legacy alias for GET /api/v1/reconciliation-runs.
+      operationId: listReconciliationJobs
+      tags:
+        - Reconciliation
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+      responses:
+        '200':
+          description: Recent reconciliation jobs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationJobListResponse'
     post:
       summary: Trigger reconciliation job
       description: >
@@ -339,14 +422,14 @@ paths:
         - $ref: '#/components/parameters/XCorrelationID'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/CreateReconciliationRequest'
       responses:
         '201':
-          description: Reconciliation job created and started
+          description: Reconciliation job created and completed (or PARTIAL)
           content:
             application/json:
               schema:
@@ -359,6 +442,18 @@ paths:
                 $ref: '#/components/schemas/ProblemDetails'
         '409':
           description: Conflict or reused idempotency key with different payload
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          description: Upstream dependency unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '504':
+          description: Upstream dependency timed out
           content:
             application/problem+json:
               schema:
@@ -517,7 +612,7 @@ components:
           example: "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11"
         status:
           type: string
-          enum: [PENDING, RUNNING, COMPLETED, FAILED]
+          enum: [PENDING, RUNNING, COMPLETED, PARTIAL, FAILED]
           example: "COMPLETED"
         from_time:
           type: string
@@ -544,6 +639,20 @@ components:
           format: date-time
           nullable: true
           example: "2026-10-25T01:05:30Z"
+        error_message:
+          type: string
+          nullable: true
+          example: "Partial reconciliation: unavailable upstream(s): S5-STL"
+
+    ReconciliationJobListResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReconciliationJob'
 
     DiscrepancyException:
       type: object
