@@ -22,7 +22,13 @@ func lab5Router(srv *Server) http.Handler {
 	mux.HandleFunc("GET /ready", srv.ReadinessCheckHandler)
 	mux.HandleFunc("GET /api/v1/exceptions", srv.ListExceptionsHandler)
 	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.GetAccountExceptionsHandler)
+	mux.HandleFunc("POST /api/v1/reconciliation-runs", srv.TriggerJobHandler)
+	mux.HandleFunc("GET /api/v1/reconciliation-runs", srv.ListReconciliationJobsHandler)
+	mux.HandleFunc("GET /api/v1/reconciliation-runs/{id}", srv.GetReconciliationJobHandler)
 	mux.HandleFunc("POST /api/v1/reconciliations/jobs", srv.TriggerJobHandler)
+	mux.HandleFunc("GET /api/v1/reconciliations/jobs", srv.ListReconciliationJobsHandler)
+	mux.HandleFunc("GET /api/v1/reconciliations/jobs/{id}", srv.GetReconciliationJobHandler)
+	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
 	return srv.correlationMiddleware(corsMiddleware(mux))
 }
 

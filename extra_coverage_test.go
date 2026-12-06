@@ -54,9 +54,32 @@ func TestUnitLoadConfigReadsEveryEnvironmentVariable(t *testing.T) {
 	t.Setenv("DB_NAME", "n")
 	t.Setenv("DB_SSLMODE", "require")
 	t.Setenv("S2_LEDGER_BASE_URL", "http://s2.example:1")
+	t.Setenv("S3_PAYMENT_BASE_URL", "http://s3.example:2")
+	t.Setenv("S5_SETTLEMENT_BASE_URL", "http://s5.example:3")
+	t.Setenv("LEDGER_TIMEOUT_MS", "600")
+	t.Setenv("PAYMENT_TIMEOUT_MS", "700")
+	t.Setenv("SETTLEMENT_TIMEOUT_MS", "900")
+	t.Setenv("RABBITMQ_URL", "amqp://guest:guest@rmq:5672/")
+	t.Setenv("OUTBOX_POLL_INTERVAL_MS", "250")
 
-	want := Config{ServiceName: "S6-TEST", ListenAddr: "0.0.0.0:9999", DBHost: "db.example", DBPort: "5433",
-		DBUser: "u", DBPassword: "p", DBName: "n", DBSSLMode: "require", S2BaseURL: "http://s2.example:1"}
+	want := Config{
+		ServiceName:          "S6-TEST",
+		ListenAddr:           "0.0.0.0:9999",
+		DBHost:               "db.example",
+		DBPort:               "5433",
+		DBUser:               "u",
+		DBPassword:           "p",
+		DBName:               "n",
+		DBSSLMode:            "require",
+		S2BaseURL:            "http://s2.example:1",
+		S3BaseURL:            "http://s3.example:2",
+		S5BaseURL:            "http://s5.example:3",
+		LedgerTimeoutMs:      600,
+		PaymentTimeoutMs:     700,
+		SettlementTimeoutMs:  900,
+		RabbitMQURL:          "amqp://guest:guest@rmq:5672/",
+		OutboxPollIntervalMs: 250,
+	}
 	if got := loadConfig(); got != want {
 		t.Errorf("loadConfig() = %+v, want %+v", got, want)
 	}
