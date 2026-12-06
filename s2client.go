@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,6 +20,7 @@ const DefaultS2BaseURL = "http://localhost:8082"
 type S2ClientConfig struct {
 	BaseURL string
 	Timeout time.Duration
+	Retry   RetryPolicy
 }
 
 // LoadS2Config loads S2 client settings from environment variables.
@@ -36,7 +35,8 @@ func LoadS2Config() S2ClientConfig {
 
 	return S2ClientConfig{
 		BaseURL: strings.TrimRight(baseURL, "/"),
-		Timeout: 5 * time.Second,
+		Timeout: parseTimeoutEnv("LEDGER_TIMEOUT_MS", defaultUpstreamTimeoutMs),
+		Retry:   DefaultRetryPolicy(),
 	}
 }
 
@@ -44,32 +44,19 @@ func LoadS2Config() S2ClientConfig {
 type S2Client struct {
 	baseURL    string
 	httpClient *http.Client
+	retry      RetryPolicy
 }
 
-// NewS2Client initializes a new S2Client with connection pooling and timeouts.
+// NewS2Client initializes a new S2Client with connection pooling, per-attempt timeout, and retry policy.
 func NewS2Client(cfg S2ClientConfig) *S2Client {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		timeout = parseTimeoutEnv("LEDGER_TIMEOUT_MS", defaultUpstreamTimeoutMs)
 	}
-
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   3 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 20,
-		IdleConnTimeout:     90 * time.Second,
-	}
-
 	return &S2Client{
-		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   timeout,
-		},
+		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
+		httpClient: newPooledHTTPClient(timeout),
+		retry:      normalizeRetryPolicy(cfg.Retry),
 	}
 }
 
@@ -132,7 +119,7 @@ type TrialBalanceResponse struct {
 
 // --- Fault Tolerance & Error Handling ---
 
-// S2ProblemError represents RFC 7807/9457 error details returned by S2.
+// S2ProblemError represents RFC 7807/9457 error details returned by an upstream service.
 type S2ProblemError struct {
 	StatusCode int
 	Code       string
@@ -145,40 +132,25 @@ func (e *S2ProblemError) Error() string {
 	return fmt.Sprintf("s2 error (status %d, code %s): %s - %s", e.StatusCode, e.Code, e.Title, e.Detail)
 }
 
-// Client error categories
-var (
-	ErrUpstreamTimeout    = errors.New("UPSTREAM_TIMEOUT: upstream S2 service request timed out")
-	ErrServiceUnavailable = errors.New("SERVICE_UNAVAILABLE: upstream S2 service is unreachable")
-	ErrTrialBalanceFailed = errors.New("TRIAL_BALANCE_UNBALANCED: S2 ledger total debits do not equal total credits")
-)
-
-func (c *S2Client) handleRequestError(err error) error {
-	if err == nil {
+// Unwrap lets callers check errors.Is(err, ErrUpstreamTimeout) / ErrServiceUnavailable
+// while preserving *S2ProblemError via errors.As.
+func (e *S2ProblemError) Unwrap() error {
+	switch e.StatusCode {
+	case http.StatusGatewayTimeout:
+		return ErrUpstreamTimeout
+	case http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusTooManyRequests:
+		return ErrServiceUnavailable
+	default:
 		return nil
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return fmt.Errorf("%w: %v", ErrUpstreamTimeout, err)
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w: %v", ErrUpstreamTimeout, err)
-	}
-	return fmt.Errorf("%w: %v", ErrServiceUnavailable, err)
 }
 
-func (c *S2Client) doRequest(req *http.Request) (*http.Response, error) {
-	// Propagate X-Correlation-ID from context (GEN-08)
-	if cid, ok := req.Context().Value(correlationKey).(string); ok && cid != "" {
-		req.Header.Set("X-Correlation-ID", cid)
-	}
-	req.Header.Set("Accept", "application/json, application/problem+json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, c.handleRequestError(err)
-	}
-	return resp, nil
-}
+// Client error categories
+var (
+	ErrUpstreamTimeout    = errors.New("UPSTREAM_TIMEOUT: upstream service request timed out")
+	ErrServiceUnavailable = errors.New("SERVICE_UNAVAILABLE: upstream service is unreachable")
+	ErrTrialBalanceFailed = errors.New("TRIAL_BALANCE_UNBALANCED: S2 ledger total debits do not equal total credits")
+)
 
 // --- Client Methods ---
 
@@ -216,39 +188,11 @@ func (c *S2Client) FetchJournalEntries(ctx context.Context, query JournalEntryQu
 		endpoint = fmt.Sprintf("%s?%s", endpoint, params.Encode())
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := c.doRequest(req)
+	_, bodyBytes, err := resilientDo(ctx, c.httpClient, "S2-LDG", c.retry, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response body: %w", err)
-	}
-
-	if resp.StatusCode >= 400 {
-		var prob ProblemDetails
-		if err := json.Unmarshal(bodyBytes, &prob); err == nil && prob.Title != "" {
-			return nil, &S2ProblemError{
-				StatusCode: resp.StatusCode,
-				Code:       prob.Code,
-				Title:      prob.Title,
-				Detail:     prob.Detail,
-				Problem:    prob,
-			}
-		}
-		return nil, &S2ProblemError{
-			StatusCode: resp.StatusCode,
-			Code:       "UPSTREAM_ERROR",
-			Title:      "Upstream S2 Error",
-			Detail:     string(bodyBytes),
-		}
 	}
 
 	var result PagedJournalEntries
@@ -286,39 +230,11 @@ func (c *S2Client) FetchAllJournalEntries(ctx context.Context, query JournalEntr
 func (c *S2Client) FetchTrialBalance(ctx context.Context) (*TrialBalanceResponse, error) {
 	endpoint := fmt.Sprintf("%s/api/v1/reports/trial-balance", c.baseURL)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := c.doRequest(req)
+	_, bodyBytes, err := resilientDo(ctx, c.httpClient, "S2-LDG", c.retry, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response body: %w", err)
-	}
-
-	if resp.StatusCode >= 400 {
-		var prob ProblemDetails
-		if err := json.Unmarshal(bodyBytes, &prob); err == nil && prob.Title != "" {
-			return nil, &S2ProblemError{
-				StatusCode: resp.StatusCode,
-				Code:       prob.Code,
-				Title:      prob.Title,
-				Detail:     prob.Detail,
-				Problem:    prob,
-			}
-		}
-		return nil, &S2ProblemError{
-			StatusCode: resp.StatusCode,
-			Code:       "UPSTREAM_ERROR",
-			Title:      "Upstream S2 Error",
-			Detail:     string(bodyBytes),
-		}
 	}
 
 	var tb TrialBalanceResponse
@@ -326,7 +242,6 @@ func (c *S2Client) FetchTrialBalance(ctx context.Context) (*TrialBalanceResponse
 		return nil, fmt.Errorf("unmarshal trial balance: %w", err)
 	}
 
-	// Verify integrity checks
 	if !tb.IsBalanced || tb.TotalDebit != tb.TotalCredit {
 		return &tb, fmt.Errorf("%w: total_debit=%d total_credit=%d is_balanced=%t",
 			ErrTrialBalanceFailed, tb.TotalDebit, tb.TotalCredit, tb.IsBalanced)

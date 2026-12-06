@@ -7,10 +7,13 @@
 CREATE TABLE IF NOT EXISTS reconciliation_jobs (
     id UUID PRIMARY KEY,
     business_date DATE NOT NULL,
-    status VARCHAR(20) NOT NULL CHECK (status IN ('PENDING', 'IN_PROGRESS', 'COMPLETED', 'FAILED')),
+    status VARCHAR(20) NOT NULL CHECK (status IN ('PENDING', 'IN_PROGRESS', 'RUNNING', 'COMPLETED', 'PARTIAL', 'FAILED')),
     total_checked INT NOT NULL DEFAULT 0,
     matched_count INT NOT NULL DEFAULT 0,
     discrepancy_count INT NOT NULL DEFAULT 0,
+    total_amount BIGINT NOT NULL DEFAULT 0,
+    from_time TIMESTAMPTZ,
+    to_time TIMESTAMPTZ,
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at TIMESTAMPTZ,
     error_message TEXT
@@ -42,9 +45,33 @@ CREATE TABLE IF NOT EXISTS exceptions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 4. Indexes & Constraints (Fast account lookups and cursor pagination)
+-- 4. Indexes & Constraints (Fast account lookups, cursor pagination, and RCN-NFR-02 dedup)
 CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type);
+
+-- 5. Session 9: Idempotency-Key store (GEN-07)
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key            TEXT        NOT NULL,
+    operation      TEXT        NOT NULL,
+    request_hash   TEXT        NOT NULL,
+    status_code    INTEGER,
+    response_body  JSONB,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (key, operation)
+);
+CREATE INDEX IF NOT EXISTS idempotency_keys_created_at ON idempotency_keys (created_at);
+
+-- 6. Session 9: Transactional Outbox for RabbitMQ domain events
+CREATE TABLE IF NOT EXISTS outbox (
+    id            BIGSERIAL   PRIMARY KEY,
+    event_id      UUID        NOT NULL UNIQUE,
+    routing_key   TEXT        NOT NULL,
+    payload       JSONB       NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS outbox_unpublished ON outbox (id) WHERE published_at IS NULL;
 
 -- ============================================================================
 -- Seed Data for Team 1 (Account - Consumer) automated verification

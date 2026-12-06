@@ -49,27 +49,45 @@ type ExceptionsResponse struct {
 
 // ReconciliationJob represents a reconciliation execution job result.
 type ReconciliationJob struct {
-	ID                    string    `json:"id" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	Status                string    `json:"status" example:"COMPLETED"`
-	FromTime              time.Time `json:"from_time"`
-	ToTime                time.Time `json:"to_time"`
-	MatchedCount          int       `json:"matched_count" example:"350"`
-	DiscrepancyCount      int       `json:"discrepancy_count" example:"0"`
-	TotalAmountReconciled Money     `json:"total_amount_reconciled"`
-	CreatedAt             time.Time `json:"created_at"`
+	ID                    string     `json:"id" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	Status                string     `json:"status" example:"COMPLETED"`
+	FromTime              time.Time  `json:"from_time"`
+	ToTime                time.Time  `json:"to_time"`
+	MatchedCount          int        `json:"matched_count" example:"350"`
+	DiscrepancyCount      int        `json:"discrepancy_count" example:"0"`
+	TotalAmountReconciled Money      `json:"total_amount_reconciled"`
+	CreatedAt             time.Time  `json:"created_at"`
+	CompletedAt           *time.Time `json:"completed_at,omitempty"`
+	ErrorMessage          *string    `json:"error_message,omitempty"`
 }
 
 // Config holds runtime configuration loaded from environment variables (GEN-12).
 type Config struct {
-	ServiceName string
-	ListenAddr  string
-	DBHost      string
-	DBPort      string
-	DBUser      string
-	DBPassword  string
-	DBName      string
-	DBSSLMode   string
-	S2BaseURL   string
+	ServiceName          string
+	ListenAddr           string
+	DBHost               string
+	DBPort               string
+	DBUser               string
+	DBPassword           string
+	DBName               string
+	DBSSLMode            string
+	S2BaseURL            string
+	S3BaseURL            string
+	S5BaseURL            string
+	LedgerTimeoutMs      int
+	PaymentTimeoutMs     int
+	SettlementTimeoutMs  int
+	RabbitMQURL          string
+	OutboxPollIntervalMs int
+}
+
+func envInt(key string, fallback int) int {
+	if raw := os.Getenv(key); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
 }
 
 func loadConfig() Config {
@@ -111,27 +129,45 @@ func loadConfig() Config {
 	}
 	s2BaseURL := os.Getenv("S2_LEDGER_BASE_URL")
 	if s2BaseURL == "" {
-		s2BaseURL = "http://localhost:8082"
+		s2BaseURL = DefaultS2BaseURL
+	}
+	s3BaseURL := os.Getenv("S3_PAYMENT_BASE_URL")
+	if s3BaseURL == "" {
+		s3BaseURL = DefaultS3BaseURL
+	}
+	s5BaseURL := os.Getenv("S5_SETTLEMENT_BASE_URL")
+	if s5BaseURL == "" {
+		s5BaseURL = DefaultS5BaseURL
 	}
 
 	return Config{
-		ServiceName: serviceName,
-		ListenAddr:  listenAddr,
-		DBHost:      dbHost,
-		DBPort:      dbPort,
-		DBUser:      dbUser,
-		DBPassword:  dbPassword,
-		DBName:      dbName,
-		DBSSLMode:   dbSSLMode,
-		S2BaseURL:   s2BaseURL,
+		ServiceName:          serviceName,
+		ListenAddr:           listenAddr,
+		DBHost:               dbHost,
+		DBPort:               dbPort,
+		DBUser:               dbUser,
+		DBPassword:           dbPassword,
+		DBName:               dbName,
+		DBSSLMode:            dbSSLMode,
+		S2BaseURL:            s2BaseURL,
+		S3BaseURL:            s3BaseURL,
+		S5BaseURL:            s5BaseURL,
+		LedgerTimeoutMs:      envInt("LEDGER_TIMEOUT_MS", defaultUpstreamTimeoutMs),
+		PaymentTimeoutMs:     envInt("PAYMENT_TIMEOUT_MS", defaultUpstreamTimeoutMs),
+		SettlementTimeoutMs:  envInt("SETTLEMENT_TIMEOUT_MS", defaultUpstreamTimeoutMs),
+		RabbitMQURL:          os.Getenv("RABBITMQ_URL"),
+		OutboxPollIntervalMs: envInt("OUTBOX_POLL_INTERVAL_MS", 500),
 	}
 }
 
 // Server holds application state and dependencies.
 type Server struct {
-	cfg      Config
-	db       *sql.DB
-	s2Client *S2Client
+	cfg         Config
+	db          *sql.DB
+	s2Client    *S2Client
+	s3Client    *S3Client
+	s5Client    *S5Client
+	outboxRelay *OutboxRelay
 }
 
 // ProblemDetails represents RFC 9457 error response (GEN-06).
@@ -287,14 +323,25 @@ func (s *Server) initDB() error {
 	CREATE TABLE IF NOT EXISTS reconciliation_jobs (
 		id UUID PRIMARY KEY,
 		business_date DATE NOT NULL DEFAULT CURRENT_DATE,
-		status VARCHAR(20) NOT NULL DEFAULT 'COMPLETED',
+		status VARCHAR(20) NOT NULL DEFAULT 'COMPLETED'
+			CHECK (status IN ('PENDING', 'IN_PROGRESS', 'RUNNING', 'COMPLETED', 'PARTIAL', 'FAILED')),
 		total_checked INT NOT NULL DEFAULT 0,
 		matched_count INT NOT NULL DEFAULT 0,
 		discrepancy_count INT NOT NULL DEFAULT 0,
+		total_amount BIGINT NOT NULL DEFAULT 0,
+		from_time TIMESTAMPTZ,
+		to_time TIMESTAMPTZ,
 		started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		completed_at TIMESTAMPTZ,
 		error_message TEXT
 	);
+
+	ALTER TABLE reconciliation_jobs ADD COLUMN IF NOT EXISTS total_amount BIGINT NOT NULL DEFAULT 0;
+	ALTER TABLE reconciliation_jobs ADD COLUMN IF NOT EXISTS from_time TIMESTAMPTZ;
+	ALTER TABLE reconciliation_jobs ADD COLUMN IF NOT EXISTS to_time TIMESTAMPTZ;
+	ALTER TABLE reconciliation_jobs DROP CONSTRAINT IF EXISTS reconciliation_jobs_status_check;
+	ALTER TABLE reconciliation_jobs ADD CONSTRAINT reconciliation_jobs_status_check
+		CHECK (status IN ('PENDING', 'IN_PROGRESS', 'RUNNING', 'COMPLETED', 'PARTIAL', 'FAILED'));
 
 	CREATE TABLE IF NOT EXISTS bank_accounts (
 		account_id UUID PRIMARY KEY,
@@ -322,6 +369,30 @@ func (s *Server) initDB() error {
 
 	CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 	CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type);
+
+	-- Session 9: Idempotency-Key store (GEN-07)
+	CREATE TABLE IF NOT EXISTS idempotency_keys (
+		key            TEXT        NOT NULL,
+		operation      TEXT        NOT NULL,
+		request_hash   TEXT        NOT NULL,
+		status_code    INTEGER,
+		response_body  JSONB,
+		created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		PRIMARY KEY (key, operation)
+	);
+	CREATE INDEX IF NOT EXISTS idempotency_keys_created_at ON idempotency_keys (created_at);
+
+	-- Session 9: Transactional Outbox for RabbitMQ domain events
+	CREATE TABLE IF NOT EXISTS outbox (
+		id            BIGSERIAL   PRIMARY KEY,
+		event_id      UUID        NOT NULL UNIQUE,
+		routing_key   TEXT        NOT NULL,
+		payload       JSONB       NOT NULL,
+		created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		published_at  TIMESTAMPTZ
+	);
+	CREATE INDEX IF NOT EXISTS outbox_unpublished ON outbox (id) WHERE published_at IS NULL;
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("exec schema: %w", err)
@@ -662,42 +733,6 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(ExceptionsResponse{Items: items, NextCursor: next})
 }
 
-// TriggerJobHandler godoc
-// @Summary      Trigger reconciliation job
-// @Description  Start a new reconciliation run between Ledger (S2) and Settlement Gateway (S5).
-// @Tags         Reconciliation Jobs
-// @Produce      json
-// @Success      201  {object}  ReconciliationJob
-// @Failure      500  {object}  ProblemDetails
-// @Router       /api/v1/reconciliations/jobs [post]
-func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
-	jobID := uuid.NewString()
-	now := time.Now().UTC()
-	today := now.Format("2006-01-02")
-	_, err := s.db.Exec(`
-		INSERT INTO reconciliation_jobs (id, business_date, status, total_checked, matched_count, discrepancy_count, started_at, completed_at)
-		VALUES ($1, $2, 'COMPLETED', 350, 350, 0, $3, $4)
-	`, jobID, today, now.Add(-10*time.Minute), now)
-
-	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to start reconciliation", err.Error())
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(ReconciliationJob{
-		ID:                    jobID,
-		Status:                "COMPLETED",
-		FromTime:              now.Add(-24 * time.Hour),
-		ToTime:                now,
-		MatchedCount:          350,
-		DiscrepancyCount:      0,
-		TotalAmountReconciled: Money{Amount: 12500000000, Currency: "IRR"},
-		CreatedAt:             now,
-	})
-}
-
 func main() {
 	cfg := loadConfig()
 
@@ -713,9 +748,24 @@ func main() {
 
 	s2Client := NewS2Client(S2ClientConfig{
 		BaseURL: cfg.S2BaseURL,
-		Timeout: 5 * time.Second,
+		Timeout: time.Duration(cfg.LedgerTimeoutMs) * time.Millisecond,
 	})
-	srv := &Server{cfg: cfg, db: db, s2Client: s2Client}
+	s3Client := NewS3Client(S3ClientConfig{
+		BaseURL: cfg.S3BaseURL,
+		Timeout: time.Duration(cfg.PaymentTimeoutMs) * time.Millisecond,
+	})
+	s5Client := NewS5Client(S5ClientConfig{
+		BaseURL: cfg.S5BaseURL,
+		Timeout: time.Duration(cfg.SettlementTimeoutMs) * time.Millisecond,
+	})
+
+	srv := &Server{
+		cfg:      cfg,
+		db:       db,
+		s2Client: s2Client,
+		s3Client: s3Client,
+		s5Client: s5Client,
+	}
 
 	// Try verifying DB connection
 	if err := db.Ping(); err != nil {
@@ -729,6 +779,29 @@ func main() {
 		}
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
+	// Start background cleanup for idempotency keys older than 24h (GEN-07)
+	go srv.startIdempotencyCleanup(bgCtx)
+
+	// Start Transactional Outbox relay when RABBITMQ_URL is configured
+	if cfg.RabbitMQURL != "" {
+		publisher := NewRabbitMQPublisher(cfg.RabbitMQURL)
+		defer func() { _ = publisher.Close() }()
+		srv.outboxRelay = NewOutboxRelay(
+			db,
+			publisher,
+			time.Duration(cfg.OutboxPollIntervalMs)*time.Millisecond,
+			cfg.ServiceName,
+		)
+		go srv.outboxRelay.Start(bgCtx)
+		logJSON("INFO", cfg.ServiceName, "", "Transactional Outbox relay started", map[string]any{
+			"exchange":         LabBankEventsExchange,
+			"poll_interval_ms": cfg.OutboxPollIntervalMs,
+		})
+	}
+
 	mux := http.NewServeMux()
 
 	// 1. GET /health (Liveness health check - GEN-10)
@@ -738,16 +811,23 @@ func main() {
 	mux.HandleFunc("GET /ready", srv.ReadinessCheckHandler)
 
 	// 3. GET /api/v1/exceptions (List discrepancies with pagination - GEN-09)
-	// 3. GET /api/v1/exceptions (List discrepancies with pagination - GEN-09)
 	mux.HandleFunc("GET /api/v1/exceptions", srv.ListExceptionsHandler)
 
 	// 4. GET /api/v1/accounts/{id}/exceptions (Loop endpoint for Team 1 Consumer - KAN-12)
 	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.GetAccountExceptionsHandler)
 
-	// 5. POST /api/v1/reconciliations/jobs (Trigger reconciliation run)
+	// 5. Reconciliation runs (canonical Session 9 path + legacy alias)
+	mux.HandleFunc("POST /api/v1/reconciliation-runs", srv.TriggerJobHandler)
+	mux.HandleFunc("GET /api/v1/reconciliation-runs", srv.ListReconciliationJobsHandler)
+	mux.HandleFunc("GET /api/v1/reconciliation-runs/{id}", srv.GetReconciliationJobHandler)
 	mux.HandleFunc("POST /api/v1/reconciliations/jobs", srv.TriggerJobHandler)
+	mux.HandleFunc("GET /api/v1/reconciliations/jobs", srv.ListReconciliationJobsHandler)
+	mux.HandleFunc("GET /api/v1/reconciliations/jobs/{id}", srv.GetReconciliationJobHandler)
 
-	// 6. Serve OpenAPI & Swagger files
+	// 6. Ledger trial balance audit endpoint (upstream S2 check)
+	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
+
+	// 7. Serve OpenAPI & Swagger files
 	mux.HandleFunc("GET /docs/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 		http.ServeFile(w, r, "openapi/reconciliation.yaml")
@@ -811,7 +891,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
