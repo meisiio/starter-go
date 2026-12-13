@@ -32,7 +32,7 @@
 
 **تماس بیرونی داخل تراکنش:** ندارد. تمامی فراخوانی‌های HTTP به S2، S3 و S5 پیش از `s.db.BeginTx` انجام می‌شوند و ارسال به RabbitMQ از طریق جدول `outbox` پس از Commit انجام می‌گیرد.
 
-**اجرای سبز پس از رفع:** *(پس از اجرای CI روی Commit رفع به‌روزرسانی می‌شود؛ ۲۰ تکرار محلی با `-race` سبز: `ok example.com/softwarelab/starter 5.372s`)*
+**اجرای سبز پس از رفع:** https://github.com/meisiio/starter-go/actions/runs/49156690238 (۱۰ تکرار در CI با `-count=10 -race`، به علاوه ۲۰ تکرار محلی با `-count=20 -race`: `ok example.com/softwarelab/starter 5.647s`).
 
 **نتیجه با دو نمونه از سرویس:** ۱۰ درخواست هم‌زمان (۵ به پورت `8086` و ۵ به پورت `9086`) با `scripts/fire.sh -n 10 -p 8086,9086 -u /api/v1/reconciliation-runs -d rcn_body.json -k unique`: ۱۰ پاسخ `201` (۵ روی `8086` و ۵ روی `9086`)؛ نتیجه‌ی پایگاه‌داده: `total_exceptions = 10`، `unique_pairs = 10`، `duplicate_pairs = 0`، `outbox_events = 10`.
 
@@ -71,6 +71,6 @@
 
 **تماس بیرونی داخل تراکنش:** ندارد.
 
-**اجرای سبز پس از رفع:** *(پس از اجرای CI روی Commit رفع به‌روزرسانی می‌شود؛ ۲۰ تکرار محلی با `-race` سبز: `ok example.com/softwarelab/starter 5.372s`)*
+**اجرای سبز پس از رفع:** https://github.com/meisiio/starter-go/actions/runs/49156690238 (۱۰ تکرار در CI با `-count=10 -race`، به علاوه ۲۰ تکرار محلی با `-count=20 -race`: `ok example.com/softwarelab/starter 5.647s`).
 
 **نتیجه با دو نمونه از سرویس:** ۱۰ درخواست هم‌زمان (۵ به پورت `8086` و ۵ به پورت `9086`) با `scripts/fire.sh -n 10 -X PATCH -p 8086,9086 -u /api/v1/exceptions/<id>/resolve -d resolve_body.json -k none`: دقیقاً ۱ پاسخ `200` (روی پورت `9086`) و ۹ پاسخ `409` (۵ روی `8086` و ۴ روی `9086`)؛ نتیجه‌ی پایگاه‌داده: `status = RESOLVED`، `version = 2`، `resolved_by = auditor_1`، `resolution_notes = Two-instance concurrent resolution #1` (منطبق با پاسخ `200`).
