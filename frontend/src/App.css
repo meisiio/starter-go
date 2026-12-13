@@ -409,3 +409,19 @@
   border-top-color: #fff;
   animation: spin 0.8s linear infinite;
 }
+
+/* Session 10: Resolve exception form & compact action button */
+.resolve-form {
+  border-color: rgba(59, 130, 246, 0.35);
+}
+
+.btn-sm {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.75rem;
+}
+
+.resolution-note-line {
+  margin-top: 0.35rem;
+  font-size: 0.75rem;
+  color: #34d399;
+}

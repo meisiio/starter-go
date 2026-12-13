@@ -41,11 +41,28 @@ CREATE TABLE IF NOT EXISTS exceptions (
     currency CHAR(3) NOT NULL DEFAULT 'IRR',
     status VARCHAR(20) NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'UNDER_REVIEW', 'RESOLVED', 'DISMISSED')),
     resolution_notes TEXT,
+    resolved_by VARCHAR(100),
+    version INT NOT NULL DEFAULT 1 CHECK (version >= 1),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 4. Indexes & Constraints (Fast account lookups, cursor pagination, and RCN-NFR-02 dedup)
+-- Session 10 additive Expand-only migrations (backward-compatible with v0.9.0)
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS resolved_by VARCHAR(100);
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1;
+DO $$ BEGIN
+    ALTER TABLE exceptions ADD CONSTRAINT exceptions_version_positive CHECK (version >= 1);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+-- Deduplicate any pre-existing (reference_id, discrepancy_type) rows before enforcing UNIQUE index.
+DELETE FROM exceptions a
+USING exceptions b
+WHERE a.ctid > b.ctid
+  AND a.reference_id = b.reference_id
+  AND a.discrepancy_type = b.discrepancy_type;
+
+-- 4. Indexes & Constraints (Fast account lookups, cursor pagination, and RCN-FR-05 / RCN-NFR-02 dedup)
 CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type);

@@ -58,6 +58,7 @@ jobs:
             psql "$DATABASE_URL" -f scripts/schema_and_seed.sql
           fi
           go test -v -race ./...
+          go test -v -race -run TestConcurrent -count=10 ./...
 
   contract-test:
     runs-on: ubuntu-latest

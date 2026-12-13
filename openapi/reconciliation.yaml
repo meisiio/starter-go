@@ -707,6 +707,11 @@ components:
           type: string
           nullable: true
           example: "auditor_reza"
+        version:
+          type: integer
+          minimum: 1
+          description: Optimistic concurrency version incremented on every status/resolution update
+          example: 1
         created_at:
           type: string
           format: date-time
@@ -744,6 +749,11 @@ components:
         operator_username:
           type: string
           example: "financial_auditor_01"
+        version:
+          type: integer
+          minimum: 1
+          description: Optional optimistic lock version previously read from GET /api/v1/exceptions
+          example: 1
 
     Money:
       type: object

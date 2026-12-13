@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -552,140 +553,169 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Single database transaction: Idempotency-Key claim + job + deduplicated exceptions + outbox events.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to start reconciliation", err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
+	// Sort discrepancies deterministically by (ReferenceID, DiscrepancyType) so concurrent
+	// transactions always acquire unique-index locks in the same order (preventing 40P01 deadlocks).
+	sort.Slice(outcome.Discrepancies, func(i, j int) bool {
+		if outcome.Discrepancies[i].ReferenceID != outcome.Discrepancies[j].ReferenceID {
+			return outcome.Discrepancies[i].ReferenceID < outcome.Discrepancies[j].ReferenceID
+		}
+		return outcome.Discrepancies[i].DiscrepancyType < outcome.Discrepancies[j].DiscrepancyType
+	})
 
-	if idemKey != "" {
-		stored, err := claimIdempotencyTx(ctx, tx, idemKey, canonicalReconciliationOp, reqHash)
-		if errors.Is(err, errIdempotencyKeyReused) {
-			writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency Key Reused",
-				"This Idempotency-Key was already used with a different request payload")
-			return
-		}
-		if errors.Is(err, errIdempotencyInFlight) {
-			writeProblem(w, r, http.StatusConflict, "CONFLICT", "Request In Progress",
-				"A request with this Idempotency-Key is currently being processed")
-			return
-		}
+	// Single database transaction (with bounded retry on 40001/40P01):
+	// Idempotency-Key claim + job + deduplicated exceptions + outbox events.
+	// Note: all outbound HTTP calls to S2/S3/S5 finished BEFORE this transaction begins.
+	var (
+		replayedResp   *storedIdempotencyResponse
+		finalRespBytes []byte
+		finalJobID     string
+		newEventsCount int
+	)
+
+	txErr := withTxRetry(ctx, 3, func(txCtx context.Context) error {
+		replayedResp = nil
+		finalRespBytes = nil
+		finalJobID = ""
+		newEventsCount = 0
+
+		tx, err := s.db.BeginTx(txCtx, nil)
 		if err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
-			return
+			return err
 		}
-		if stored != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(stored.StatusCode)
-			_, _ = w.Write(stored.ResponseBody)
-			return
-		}
-	}
+		defer func() { _ = tx.Rollback() }()
 
-	jobID := uuid.NewString()
-	completedAt := time.Now().UTC()
-	var errMsgPtr *string
-	if outcome.ErrorMessage != "" {
-		errMsgPtr = &outcome.ErrorMessage
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO reconciliation_jobs
-			(id, business_date, status, total_checked, matched_count, discrepancy_count, started_at, completed_at, error_message, from_time, to_time, total_amount)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-	`, jobID, businessDate, outcome.Status, outcome.TotalChecked, outcome.MatchedCount,
-		outcome.DiscrepancyCount, now, completedAt, errMsgPtr, fromTime, toTime, outcome.TotalAmountReconciled); err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save reconciliation job", err.Error())
-		return
-	}
-
-	// Insert newly detected discrepancies and write ExceptionOpened outbox events atomically.
-	// ON CONFLICT (reference_id, discrepancy_type) DO NOTHING guarantees RCN-NFR-02:
-	// re-running reconciliation over the same window never creates duplicate exceptions or events.
-	newEventsCount := 0
-	for _, disc := range outcome.Discrepancies {
-		excID := uuid.NewString()
-		currency := disc.Currency
-		if currency == "" {
-			currency = "IRR"
+		if idemKey != "" {
+			stored, err := claimIdempotencyTx(txCtx, tx, idemKey, canonicalReconciliationOp, reqHash)
+			if err != nil {
+				return err
+			}
+			if stored != nil {
+				replayedResp = stored
+				return nil
+			}
 		}
-		var insertedID string
-		err := tx.QueryRowContext(ctx, `
-			INSERT INTO exceptions
-				(id, job_id, account_id, reference_id, entry_id, discrepancy_type,
-				 expected_amount, actual_amount, difference_amount, currency, status, resolution_notes, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'OPEN', $11, $12, $12)
-			ON CONFLICT (reference_id, discrepancy_type) DO NOTHING
-			RETURNING id::text
-		`, excID, jobID, disc.AccountID, disc.ReferenceID, disc.EntryID, disc.DiscrepancyType,
-			disc.ExpectedAmount, disc.ActualAmount, disc.DifferenceAmount, currency, disc.Description, completedAt).Scan(&insertedID)
-		if errors.Is(err, sql.ErrNoRows) {
-			// Already recorded in a previous run for this window — skip outbox event (RCN-NFR-02).
-			continue
+
+		jobID := uuid.NewString()
+		completedAt := time.Now().UTC()
+		var errMsgPtr *string
+		if outcome.ErrorMessage != "" {
+			errMsgPtr = &outcome.ErrorMessage
 		}
+
+		if _, err := tx.ExecContext(txCtx, `
+			INSERT INTO reconciliation_jobs
+				(id, business_date, status, total_checked, matched_count, discrepancy_count, started_at, completed_at, error_message, from_time, to_time, total_amount)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		`, jobID, businessDate, outcome.Status, outcome.TotalChecked, outcome.MatchedCount,
+			outcome.DiscrepancyCount, now, completedAt, errMsgPtr, fromTime, toTime, outcome.TotalAmountReconciled); err != nil {
+			return fmt.Errorf("save reconciliation job: %w", err)
+		}
+
+		// Insert newly detected discrepancies and write ExceptionOpened outbox events atomically.
+		// UNIQUE INDEX idx_exceptions_ref_type (reference_id, discrepancy_type) + ON CONFLICT DO NOTHING
+		// enforces RCN-FR-05 / RCN-NFR-02 across concurrent requests and multiple service instances.
+		for _, disc := range outcome.Discrepancies {
+			excID := uuid.NewString()
+			currency := disc.Currency
+			if currency == "" {
+				currency = "IRR"
+			}
+			var insertedID string
+			err := tx.QueryRowContext(txCtx, `
+				INSERT INTO exceptions
+					(id, job_id, account_id, reference_id, entry_id, discrepancy_type,
+					 expected_amount, actual_amount, difference_amount, currency, status, resolution_notes, version, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'OPEN', $11, 1, $12, $12)
+				ON CONFLICT (reference_id, discrepancy_type) DO NOTHING
+				RETURNING id::text
+			`, excID, jobID, disc.AccountID, disc.ReferenceID, disc.EntryID, disc.DiscrepancyType,
+				disc.ExpectedAmount, disc.ActualAmount, disc.DifferenceAmount, currency, disc.Description, completedAt).Scan(&insertedID)
+			if errors.Is(err, sql.ErrNoRows) {
+				// Already recorded in an earlier or concurrent run — skip duplicate exception & outbox event.
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("persist exception: %w", err)
+			}
+
+			env := BuildExceptionOpenedEnvelope(cid, completedAt, ExceptionOpenedData{
+				ExceptionID:      insertedID,
+				JobID:            jobID,
+				AccountID:        disc.AccountID,
+				ReferenceID:      disc.ReferenceID,
+				DiscrepancyType:  disc.DiscrepancyType,
+				ExpectedAmount:   Money{Amount: disc.ExpectedAmount, Currency: currency},
+				ActualAmount:     Money{Amount: disc.ActualAmount, Currency: currency},
+				DifferenceAmount: Money{Amount: disc.DifferenceAmount, Currency: currency},
+				Status:           "OPEN",
+				Description:      disc.Description,
+			})
+			if err := insertOutboxEventTx(txCtx, tx, RoutingKeyExceptionOpened, env); err != nil {
+				return fmt.Errorf("enqueue outbox event: %w", err)
+			}
+			newEventsCount++
+		}
+
+		jobResp := ReconciliationJob{
+			ID:                    jobID,
+			Status:                outcome.Status,
+			FromTime:              fromTime,
+			ToTime:                toTime,
+			MatchedCount:          outcome.MatchedCount,
+			DiscrepancyCount:      outcome.DiscrepancyCount,
+			TotalAmountReconciled: Money{Amount: outcome.TotalAmountReconciled, Currency: "IRR"},
+			CreatedAt:             now,
+			CompletedAt:           &completedAt,
+			ErrorMessage:          errMsgPtr,
+		}
+
+		respBytes, err := json.Marshal(jobResp)
 		if err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to persist exception", err.Error())
-			return
+			return fmt.Errorf("encode job response: %w", err)
 		}
 
-		env := BuildExceptionOpenedEnvelope(cid, completedAt, ExceptionOpenedData{
-			ExceptionID:      insertedID,
-			JobID:            jobID,
-			AccountID:        disc.AccountID,
-			ReferenceID:      disc.ReferenceID,
-			DiscrepancyType:  disc.DiscrepancyType,
-			ExpectedAmount:   Money{Amount: disc.ExpectedAmount, Currency: currency},
-			ActualAmount:     Money{Amount: disc.ActualAmount, Currency: currency},
-			DifferenceAmount: Money{Amount: disc.DifferenceAmount, Currency: currency},
-			Status:           "OPEN",
-			Description:      disc.Description,
-		})
-		if err := insertOutboxEventTx(ctx, tx, RoutingKeyExceptionOpened, env); err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to enqueue outbox event", err.Error())
-			return
+		if idemKey != "" {
+			if _, err := tx.ExecContext(txCtx, `
+				UPDATE idempotency_keys
+				SET status_code = $1, response_body = $2::jsonb
+				WHERE key = $3 AND operation = $4
+			`, http.StatusCreated, string(respBytes), idemKey, canonicalReconciliationOp); err != nil {
+				return fmt.Errorf("store idempotency response: %w", err)
+			}
 		}
-		newEventsCount++
-	}
 
-	jobResp := ReconciliationJob{
-		ID:                    jobID,
-		Status:                outcome.Status,
-		FromTime:              fromTime,
-		ToTime:                toTime,
-		MatchedCount:          outcome.MatchedCount,
-		DiscrepancyCount:      outcome.DiscrepancyCount,
-		TotalAmountReconciled: Money{Amount: outcome.TotalAmountReconciled, Currency: "IRR"},
-		CreatedAt:             now,
-		CompletedAt:           &completedAt,
-		ErrorMessage:          errMsgPtr,
-	}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit reconciliation: %w", err)
+		}
 
-	respBytes, err := json.Marshal(jobResp)
-	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Encoding Error", err.Error())
+		finalJobID = jobID
+		finalRespBytes = respBytes
+		return nil
+	})
+
+	if errors.Is(txErr, errIdempotencyKeyReused) {
+		writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency Key Reused",
+			"This Idempotency-Key was already used with a different request payload")
 		return
 	}
-
-	if idemKey != "" {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE idempotency_keys
-			SET status_code = $1, response_body = $2::jsonb
-			WHERE key = $3 AND operation = $4
-		`, http.StatusCreated, string(respBytes), idemKey, canonicalReconciliationOp); err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to store idempotency response", err.Error())
-			return
-		}
+	if errors.Is(txErr, errIdempotencyInFlight) {
+		writeProblem(w, r, http.StatusConflict, "CONFLICT", "Request In Progress",
+			"A request with this Idempotency-Key is currently being processed")
+		return
 	}
-
-	if err := tx.Commit(); err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to commit reconciliation", err.Error())
+	if txErr != nil {
+		writeDBError(w, r, txErr, "Failed to save reconciliation")
+		return
+	}
+	if replayedResp != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(replayedResp.StatusCode)
+		_, _ = w.Write(replayedResp.ResponseBody)
 		return
 	}
 
 	logJSON("INFO", s.cfg.ServiceName, cid, "reconciliation run committed", map[string]any{
-		"job_id":             jobID,
+		"job_id":             finalJobID,
 		"status":             outcome.Status,
 		"matched_count":      outcome.MatchedCount,
 		"discrepancy_count":  outcome.DiscrepancyCount,
@@ -694,7 +724,7 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_, _ = w.Write(respBytes)
+	_, _ = w.Write(finalRespBytes)
 }
 
 // GetReconciliationJobHandler serves GET /api/v1/reconciliation-runs/{id} and GET /api/v1/reconciliations/jobs/{id}.
