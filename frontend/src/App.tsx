@@ -33,6 +33,9 @@ interface ExceptionItem {
   gateway_amount: Money;
   difference_amount: Money;
   description: string;
+  resolution_notes?: string | null;
+  resolved_by?: string | null;
+  version?: number;
   created_at: string;
 }
 
@@ -94,6 +97,15 @@ export default function App() {
   const [checkingStatus, setCheckingStatus] = useState<boolean>(false);
   const [runUncertain, setRunUncertain] = useState<UncertainOutcome | null>(null);
   const [runProblem, setRunProblem] = useState<Problem | null>(null);
+
+  // Session 10 (Section 6): Exception resolution form state (optimistic locking with version + 409 reload).
+  const [selectedException, setSelectedException] = useState<ExceptionItem | null>(null);
+  const [resolveAction, setResolveAction] = useState<'RESOLVED' | 'DISMISSED'>('RESOLVED');
+  const [resolveNotes, setResolveNotes] = useState<string>('');
+  const [resolveOperator, setResolveOperator] = useState<string>('financial_auditor_01');
+  const [resolving, setResolving] = useState<boolean>(false);
+  const [resolveProblem, setResolveProblem] = useState<Problem | null>(null);
+  const [resolveSuccess, setResolveSuccess] = useState<string | null>(null);
 
   // Fetch /health (GEN-10)
   const fetchHealth = async () => {
@@ -217,13 +229,21 @@ export default function App() {
       }
 
       if (!response.ok || error) {
+        const prob = error as Problem | undefined;
         setRunProblem(
-          (error as Problem) ?? {
-            title: `Request error (${response.status})`,
+          prob ?? {
+            title: response.status === 409 ? 'Conflict' : `Request error (${response.status})`,
             status: response.status,
-            detail: response.statusText,
+            code: response.status === 409 ? 'CONFLICT' : undefined,
+            detail:
+              response.status === 409
+                ? 'This request is already being processed or conflicts with a recent change. Data has been refreshed.'
+                : response.statusText,
           },
         );
+        if (response.status === 409) {
+          await fetchExceptions();
+        }
         return;
       }
 
@@ -239,6 +259,80 @@ export default function App() {
       });
     } finally {
       setReconciling(false);
+    }
+  };
+
+  // Open the optimistic-locking resolve form for a specific exception row.
+  const handleStartResolve = (item: ExceptionItem) => {
+    setSelectedException(item);
+    setResolveAction('RESOLVED');
+    setResolveNotes('');
+    setResolveProblem(null);
+    setResolveSuccess(null);
+  };
+
+  // Submit exception resolution with the version read from the page (Session 10 Section 6).
+  // Disables button while pending; on 409 displays readable Problem Details and reloads data.
+  const handleSubmitResolve = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedException || resolving) return;
+
+    setResolving(true);
+    setResolveProblem(null);
+    setResolveSuccess(null);
+
+    try {
+      const { data, error, response } = await api.PATCH('/api/v1/exceptions/{id}/resolve', {
+        params: { path: { id: selectedException.id } },
+        body: {
+          action: resolveAction,
+          notes: resolveNotes.trim(),
+          operator_username: resolveOperator.trim() || 'financial_auditor_01',
+          version: selectedException.version ?? 1,
+        },
+      });
+
+      if (response.status === 409) {
+        const prob = error as Problem | undefined;
+        setResolveProblem({
+          title: prob?.title ?? 'Exception Already Modified',
+          status: 409,
+          code: prob?.code ?? 'CONFLICT',
+          correlation_id: prob?.correlation_id,
+          detail:
+            prob?.detail ??
+            'Someone else already updated or resolved this exception while you were viewing it. The list has been refreshed with the latest state.',
+        });
+        setSelectedException(null);
+        await fetchExceptions();
+        return;
+      }
+
+      if (!response.ok || error) {
+        const prob = error as Problem | undefined;
+        setResolveProblem(
+          prob ?? {
+            title: `Request error (${response.status})`,
+            status: response.status,
+            detail: response.statusText,
+          },
+        );
+        return;
+      }
+
+      const updated = data as ExceptionItem | undefined;
+      setResolveSuccess(
+        `Exception ${selectedException.transaction_reference} marked as ${updated?.status ?? resolveAction} (version ${updated?.version ?? (selectedException.version ?? 1) + 1}).`,
+      );
+      setSelectedException(null);
+      await fetchExceptions();
+    } catch {
+      setResolveProblem({
+        title: 'Network Error',
+        detail: 'Unable to reach the server to save resolution. Refresh the list to verify current status.',
+      });
+    } finally {
+      setResolving(false);
     }
   };
 
@@ -595,6 +689,89 @@ export default function App() {
           </div>
         )}
 
+        {/* Session 10: Exception resolution form (version + 409 Problem Details + auto-reload) */}
+        <ProblemAlert problem={resolveProblem} />
+        {resolveSuccess && (
+          <div className="status-banner status-banner-info" data-testid="resolve-success-notice" role="status">
+            <strong>{resolveSuccess}</strong>
+          </div>
+        )}
+
+        {selectedException && (
+          <form
+            className="reconciliation-form resolve-form"
+            id="resolve-exception-form"
+            data-testid="resolve-exception-form"
+            onSubmit={handleSubmitResolve}
+          >
+            <div className="card-header" style={{ marginBottom: '0.75rem' }}>
+              <div>
+                <strong>Resolve Exception: {selectedException.transaction_reference}</strong>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                  ID: <code className="text-mono">{selectedException.id}</code> · Status:{' '}
+                  <span>{selectedException.status}</span> · Version:{' '}
+                  <code data-testid="resolve-form-version">v{selectedException.version ?? 1}</code>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setSelectedException(null)}
+                disabled={resolving}
+              >
+                Cancel
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="form-field">
+                <span>Action</span>
+                <select
+                  aria-label="Resolution Action"
+                  value={resolveAction}
+                  onChange={(e) => setResolveAction(e.target.value as 'RESOLVED' | 'DISMISSED')}
+                  disabled={resolving}
+                >
+                  <option value="RESOLVED">RESOLVED</option>
+                  <option value="DISMISSED">DISMISSED</option>
+                </select>
+              </label>
+              <label className="form-field">
+                <span>Operator Username</span>
+                <input
+                  type="text"
+                  aria-label="Operator Username"
+                  value={resolveOperator}
+                  onChange={(e) => setResolveOperator(e.target.value)}
+                  disabled={resolving}
+                  required
+                />
+              </label>
+              <label className="form-field">
+                <span>Resolution Notes</span>
+                <input
+                  type="text"
+                  aria-label="Resolution Notes"
+                  placeholder="Enter resolution explanation..."
+                  value={resolveNotes}
+                  onChange={(e) => setResolveNotes(e.target.value)}
+                  disabled={resolving}
+                  required
+                />
+              </label>
+            </div>
+            <div className="form-actions" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="submit"
+                id="btn-submit-resolution"
+                className="btn-primary"
+                disabled={resolving}
+              >
+                {resolving ? 'Saving...' : 'Save Resolution'}
+              </button>
+            </div>
+          </form>
+        )}
+
         <div className="table-responsive">
           <ProblemAlert problem={listProblem} />
           <table className="custom-table" id="exceptions-table">
@@ -603,22 +780,24 @@ export default function App() {
                 <th>Tx Reference</th>
                 <th>Discrepancy Type</th>
                 <th>Status</th>
+                <th>Version</th>
                 <th>Ledger (S2)</th>
                 <th>Gateway (S5)</th>
                 <th>Difference</th>
-                <th>Description</th>
+                <th>Description / Resolution</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody>
               {loadingExceptions ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '2rem' }}>
+                  <td colSpan={9} style={{ textAlign: 'center', padding: '2rem' }}>
                     Loading exceptions...
                   </td>
                 </tr>
               ) : exceptions.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
+                  <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
                     No open discrepancies. All accounts in balance!
                   </td>
                 </tr>
@@ -630,12 +809,36 @@ export default function App() {
                       <span className="badge badge-warning">{item.type}</span>
                     </td>
                     <td>
-                      <span className="badge badge-error">{item.status}</span>
+                      <span className={item.status === 'RESOLVED' || item.status === 'DISMISSED' ? 'badge badge-success' : 'badge badge-error'}>
+                        {item.status}
+                      </span>
                     </td>
+                    <td className="text-mono">v{item.version ?? 1}</td>
                     <td className="text-mono">{formatRials(item.ledger_amount.amount)}</td>
                     <td className="text-mono">{formatRials(item.gateway_amount.amount)}</td>
                     <td className="text-mono text-danger">{formatRials(item.difference_amount.amount)}</td>
-                    <td style={{ maxWidth: '320px', color: 'var(--text-secondary)' }}>{item.description}</td>
+                    <td style={{ maxWidth: '320px', color: 'var(--text-secondary)' }}>
+                      <div>{item.description}</div>
+                      {item.resolution_notes && (
+                        <div className="resolution-note-line">
+                          <strong>Resolution:</strong> {item.resolution_notes}
+                          {item.resolved_by ? ` (${item.resolved_by})` : ''}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      {item.status === 'OPEN' || item.status === 'UNDER_REVIEW' ? (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => handleStartResolve(item)}
+                        >
+                          Resolve
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Closed</span>
+                      )}
+                    </td>
                   </tr>
                 ))
               )}

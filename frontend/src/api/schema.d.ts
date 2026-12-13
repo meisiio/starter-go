@@ -343,6 +343,11 @@ export interface components {
             /** @example auditor_reza */
             resolved_by?: string | null;
             /**
+             * @description Optimistic concurrency version incremented on every status/resolution update
+             * @example 1
+             */
+            version?: number;
+            /**
              * Format: date-time
              * @example 2026-10-25T01:05:00Z
              */
@@ -366,6 +371,11 @@ export interface components {
             notes: string;
             /** @example financial_auditor_01 */
             operator_username: string;
+            /**
+             * @description Optional optimistic lock version previously read from GET /api/v1/exceptions
+             * @example 1
+             */
+            version?: number;
         };
         /** @description Monetary amount in Rials (GEN-03 standard) */
         Money: {

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:15
+    image: postgres:16-alpine
     container_name: labbank-postgres
     restart: always
     environment:
@@ -29,13 +29,14 @@ services:
       timeout: 5s
       retries: 20
 
-  # Local neighbor stubs for Session 9 fault-injection scenarios (override URLs to point to real GHCR images).
+  # Local neighbor stubs for Session 9/10 scenarios (configured with 10 discrepancies by default).
   s2-stub:
     build: ./stubs
     container_name: labbank-s2-stub
     environment:
       STUB_SERVICE: S2
       PORT: "8082"
+      DISCREPANCY_COUNT: ${STUB_DISCREPANCY_COUNT:-10}
     ports:
       - "8082:8082"
 
@@ -45,6 +46,7 @@ services:
     environment:
       STUB_SERVICE: S3
       PORT: "8083"
+      DISCREPANCY_COUNT: ${STUB_DISCREPANCY_COUNT:-10}
     ports:
       - "8083:8083"
 
@@ -54,10 +56,11 @@ services:
     environment:
       STUB_SERVICE: S5
       PORT: "8085"
+      DISCREPANCY_COUNT: ${STUB_DISCREPANCY_COUNT:-10}
     ports:
       - "8085:8085"
 
-  # S6-RCN itself: `docker compose up --build` starts S6, PostgreSQL, RabbitMQ, and stubs.
+  # S6-RCN Instance 1 (host port 8086)
   rcn:
     build: .
     container_name: labbank-s6-rcn
@@ -65,10 +68,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
     environment:
       SERVICE_NAME: S6-RCN
+      INSTANCE_NAME: rcn-1
       LISTEN_ADDR: 0.0.0.0:8086
       DB_HOST: postgres
       DB_PORT: "5432"
@@ -76,18 +78,49 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-password}
       DB_NAME: ${DB_NAME:-labbank_reconciliation}
       DB_SSLMODE: disable
-      S2_LEDGER_BASE_URL: ${S2_LEDGER_BASE_URL:-http://s2-stub:8082}
-      S3_PAYMENT_BASE_URL: ${S3_PAYMENT_BASE_URL:-http://s3-stub:8083}
-      S5_SETTLEMENT_BASE_URL: ${S5_SETTLEMENT_BASE_URL:-http://s5-stub:8085}
+      S2_LEDGER_BASE_URL: ${COMPOSE_S2_BASE_URL:-http://s2-stub:8082}
+      S3_PAYMENT_BASE_URL: ${COMPOSE_S3_BASE_URL:-http://s3-stub:8083}
+      S5_SETTLEMENT_BASE_URL: ${COMPOSE_S5_BASE_URL:-http://s5-stub:8085}
       LEDGER_TIMEOUT_MS: ${LEDGER_TIMEOUT_MS:-800}
       PAYMENT_TIMEOUT_MS: ${PAYMENT_TIMEOUT_MS:-800}
       SETTLEMENT_TIMEOUT_MS: ${SETTLEMENT_TIMEOUT_MS:-800}
-      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
+      RABBITMQ_URL: ${RABBITMQ_URL:-}
       OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-500}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "8086:8086"
+
+  # S6-RCN Instance 2 (Session 10: second instance sharing the exact same PostgreSQL database on port 9086)
+  rcn-2:
+    build: .
+    container_name: labbank-s6-rcn-2
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: S6-RCN
+      INSTANCE_NAME: rcn-2
+      LISTEN_ADDR: 0.0.0.0:8086
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-admin}
+      DB_PASSWORD: ${DB_PASSWORD:-password}
+      DB_NAME: ${DB_NAME:-labbank_reconciliation}
+      DB_SSLMODE: disable
+      S2_LEDGER_BASE_URL: ${COMPOSE_S2_BASE_URL:-http://s2-stub:8082}
+      S3_PAYMENT_BASE_URL: ${COMPOSE_S3_BASE_URL:-http://s3-stub:8083}
+      S5_SETTLEMENT_BASE_URL: ${COMPOSE_S5_BASE_URL:-http://s5-stub:8085}
+      LEDGER_TIMEOUT_MS: ${LEDGER_TIMEOUT_MS:-800}
+      PAYMENT_TIMEOUT_MS: ${PAYMENT_TIMEOUT_MS:-800}
+      SETTLEMENT_TIMEOUT_MS: ${SETTLEMENT_TIMEOUT_MS:-800}
+      RABBITMQ_URL: ${RABBITMQ_URL:-}
+      OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-500}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "9086:8086"
 
 volumes:
   labbank_pgdata:

@@ -319,7 +319,18 @@ type AccountExceptionItem struct {
 }
 
 // initDB runs schema migrations and seeds initial reconciliation exceptions.
+// Acquires a transaction-scoped advisory lock so two instances starting simultaneously never race on DDL.
 func (s *Server) initDB() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin initDB tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(60102026)`); err != nil {
+		return fmt.Errorf("advisory lock: %w", err)
+	}
+
 	schema := `
 	CREATE TABLE IF NOT EXISTS reconciliation_jobs (
 		id UUID PRIMARY KEY,
@@ -365,16 +376,28 @@ func (s *Server) initDB() error {
 		status VARCHAR(20) NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'UNDER_REVIEW', 'RESOLVED', 'DISMISSED')),
 		resolution_notes TEXT,
 		resolved_by VARCHAR(100),
-		version INT NOT NULL DEFAULT 1,
+		version INT NOT NULL DEFAULT 1 CHECK (version >= 1),
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
 	ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS resolved_by VARCHAR(100);
 	ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1;
+	DO $$ BEGIN
+		ALTER TABLE exceptions ADD CONSTRAINT exceptions_version_positive CHECK (version >= 1);
+	EXCEPTION WHEN duplicate_object THEN NULL;
+	END $$;
+
+	-- Clean any legacy duplicate (reference_id, discrepancy_type) rows before enforcing UNIQUE constraint.
+	DELETE FROM exceptions a
+	USING exceptions b
+	WHERE a.ctid > b.ctid
+	  AND a.reference_id = b.reference_id
+	  AND a.discrepancy_type = b.discrepancy_type;
 
 	CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 	CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type);
 
 	-- Session 9: Idempotency-Key store (GEN-07)
 	CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -399,12 +422,12 @@ func (s *Server) initDB() error {
 	);
 	CREATE INDEX IF NOT EXISTS outbox_unpublished ON outbox (id) WHERE published_at IS NULL;
 	`
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := tx.Exec(schema); err != nil {
 		return fmt.Errorf("exec schema: %w", err)
 	}
 
 	// Seed known accounts if not present
-	_, _ = s.db.Exec(`
+	_, _ = tx.Exec(`
 		INSERT INTO bank_accounts (account_id, account_number, iban, created_at)
 		VALUES 
 			('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'AC-1001-2026', 'IR120120000000000000000001', NOW() - INTERVAL '30 days'),
@@ -414,25 +437,26 @@ func (s *Server) initDB() error {
 
 	// Check if seed jobs exist
 	var count int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM reconciliation_jobs`).Scan(&count); err == nil && count == 0 {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM reconciliation_jobs`).Scan(&count); err == nil && count == 0 {
 		jobID := "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11"
-		_, err = s.db.Exec(`
+		_, err = tx.Exec(`
 			INSERT INTO reconciliation_jobs (id, business_date, status, total_checked, matched_count, discrepancy_count, started_at, completed_at)
-			VALUES ($1, '2026-10-31', 'COMPLETED', 1422, 1420, 2, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour');
+			VALUES ($1, '2026-10-31', 'COMPLETED', 1422, 1420, 2, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour')
+			ON CONFLICT (id) DO NOTHING;
 		`, jobID)
 		if err == nil {
-			_, _ = s.db.Exec(`
+			_, _ = tx.Exec(`
 				INSERT INTO exceptions 
-				(id, job_id, account_id, reference_id, entry_id, discrepancy_type, expected_amount, actual_amount, difference_amount, currency, status, resolution_notes, created_at, updated_at)
+				(id, job_id, account_id, reference_id, entry_id, discrepancy_type, expected_amount, actual_amount, difference_amount, currency, status, resolution_notes, version, created_at, updated_at)
 				VALUES
-				('e1111111-1111-1111-1111-111111111111', $1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'f1111111-1111-1111-1111-111111111111', '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11', 'AMOUNT_MISMATCH', 25000000, 24500000, 500000, 'IRR', 'OPEN', 'Settlement fee calculation discrepancy between S2 ledger (25,000,000 IRR) and S5 gateway settlement report (24,500,000 IRR)', NOW() - INTERVAL '90 minutes', NOW() - INTERVAL '90 minutes'),
-				('e2222222-2222-2222-2222-222222222222', $1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'f2222222-2222-2222-2222-222222222222', '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c22', 'MISSING_IN_SETTLEMENT', 10000000, 0, 10000000, 'IRR', 'UNDER_REVIEW', 'Transfer recorded in S2 ledger but missing in external S5 clearing report', NOW() - INTERVAL '60 minutes', NOW() - INTERVAL '60 minutes')
+				('e1111111-1111-1111-1111-111111111111', $1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'f1111111-1111-1111-1111-111111111111', '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11', 'AMOUNT_MISMATCH', 25000000, 24500000, 500000, 'IRR', 'OPEN', 'Settlement fee calculation discrepancy between S2 ledger (25,000,000 IRR) and S5 gateway settlement report (24,500,000 IRR)', 1, NOW() - INTERVAL '90 minutes', NOW() - INTERVAL '90 minutes'),
+				('e2222222-2222-2222-2222-222222222222', $1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'f2222222-2222-2222-2222-222222222222', '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c22', 'MISSING_IN_SETTLEMENT', 10000000, 0, 10000000, 'IRR', 'UNDER_REVIEW', 'Transfer recorded in S2 ledger but missing in external S5 clearing report', 1, NOW() - INTERVAL '60 minutes', NOW() - INTERVAL '60 minutes')
 				ON CONFLICT (id) DO NOTHING;
 			`, jobID)
 		}
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 // GetAccountExceptionsHandler godoc

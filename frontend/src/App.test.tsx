@@ -6,11 +6,12 @@ import { api } from './api/client';
 
 // The page talks to the backend only through the generated client, so we replace it.
 vi.mock('./api/client', () => ({
-  api: { GET: vi.fn(), POST: vi.fn() },
+  api: { GET: vi.fn(), POST: vi.fn(), PATCH: vi.fn() },
 }));
 
 const get = api.GET as unknown as ReturnType<typeof vi.fn>;
 const post = api.POST as unknown as ReturnType<typeof vi.fn>;
+const patch = api.PATCH as unknown as ReturnType<typeof vi.fn>;
 const ok = { ok: true, status: 200, statusText: 'OK' };
 
 function mockBackend(listResult: unknown, runsResult?: unknown) {
@@ -35,6 +36,7 @@ describe('App (component tests)', () => {
   beforeEach(() => {
     get.mockReset();
     post.mockReset();
+    patch.mockReset();
   });
 
   it('shows the exceptions returned by the API', async () => {
@@ -237,5 +239,134 @@ describe('App (component tests)', () => {
     expect(card).toHaveTextContent('PARTIAL');
     expect(screen.getByTestId('run-status-badge')).toHaveTextContent('PARTIAL');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  // Session 10 Section 6: Resolve form sends version, handles 409 with readable Problem Details detail, and reloads exceptions.
+  it('sends version when resolving an exception and reloads on 409 Conflict with readable detail', async () => {
+    const user = userEvent.setup();
+    let listCalls = 0;
+    const openItem = {
+      id: 'e1111111-1111-1111-1111-111111111111',
+      job_id: '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11',
+      transaction_reference: 'f1111111-1111-1111-1111-111111111111',
+      type: 'AMOUNT_MISMATCH',
+      status: 'OPEN',
+      ledger_amount: { amount: 25000000, currency: 'IRR' },
+      gateway_amount: { amount: 24500000, currency: 'IRR' },
+      difference_amount: { amount: 500000, currency: 'IRR' },
+      description: 'AMOUNT_MISMATCH: expected 25000000 IRR, actual 24500000',
+      resolution_notes: null,
+      resolved_by: null,
+      version: 1,
+      created_at: '2026-12-13T08:00:00Z',
+    };
+    const resolvedItem = {
+      ...openItem,
+      status: 'RESOLVED',
+      resolution_notes: 'Settled by auditor_tab1',
+      resolved_by: 'auditor_tab1',
+      version: 2,
+    };
+
+    get.mockImplementation(async (path: string) => {
+      if (path === '/health') {
+        return { data: { status: 'ok', service: 'S6-RCN', version: '1.0.0', timestamp: '2026-12-13T10:00:00Z' }, response: ok };
+      }
+      if (path === '/ready') {
+        return { data: { status: 'ready', service: 'S6-RCN', database: 'connected', timestamp: '2026-12-13T10:00:00Z' }, response: ok };
+      }
+      if (path === '/api/v1/exceptions') {
+        listCalls += 1;
+        return { data: { items: [listCalls === 1 ? openItem : resolvedItem], next_cursor: null }, response: ok };
+      }
+      return { data: { items: [] }, response: ok };
+    });
+
+    patch.mockResolvedValue({
+      error: {
+        type: 'https://errors.labbank.example/conflict',
+        title: 'Exception Already Modified',
+        status: 409,
+        code: 'CONFLICT',
+        detail: 'Exception e1111111-1111-1111-1111-111111111111 was already updated by auditor_tab1 (current status: RESOLVED, version: 2). Reload to view the latest state.',
+        correlation_id: 'cid-409',
+      },
+      response: { ok: false, status: 409, statusText: 'Conflict' },
+    });
+
+    render(<App />);
+    const resolveBtn = await screen.findByRole('button', { name: /^resolve$/i });
+    await user.click(resolveBtn);
+
+    expect(screen.getByTestId('resolve-form-version')).toHaveTextContent('v1');
+    await user.type(screen.getByLabelText(/resolution notes/i), 'Resolution from tab 2');
+    await user.click(screen.getByRole('button', { name: /save resolution/i }));
+
+    expect(patch).toHaveBeenCalledWith('/api/v1/exceptions/{id}/resolve', {
+      params: { path: { id: openItem.id } },
+      body: {
+        action: 'RESOLVED',
+        notes: 'Resolution from tab 2',
+        operator_username: 'financial_auditor_01',
+        version: 1,
+      },
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/already updated by auditor_tab1/i);
+    expect(alert).toHaveTextContent('CONFLICT');
+    // Reloaded fresh data so tab 2 now displays the actual winning resolution from tab 1.
+    expect(await screen.findByText(/Settled by auditor_tab1/i)).toBeInTheDocument();
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  // Session 10 Section 6: Resolve submit button is disabled while PATCH is in flight (double-click guard).
+  it('disables Save Resolution while request is in flight', async () => {
+    const user = userEvent.setup();
+    mockBackend({
+      data: {
+        items: [
+          {
+            id: 'e1111111-1111-1111-1111-111111111111',
+            job_id: '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11',
+            transaction_reference: 'f1111111-1111-1111-1111-111111111111',
+            type: 'AMOUNT_MISMATCH',
+            status: 'OPEN',
+            ledger_amount: { amount: 25000000, currency: 'IRR' },
+            gateway_amount: { amount: 24500000, currency: 'IRR' },
+            difference_amount: { amount: 500000, currency: 'IRR' },
+            description: 'AMOUNT_MISMATCH',
+            version: 1,
+            created_at: '2026-12-13T08:00:00Z',
+          },
+        ],
+        next_cursor: null,
+      },
+      response: ok,
+    });
+
+    let finishPatch!: (val: unknown) => void;
+    patch.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishPatch = resolve;
+        }),
+    );
+
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: /^resolve$/i }));
+    await user.type(screen.getByLabelText(/resolution notes/i), 'Verified adjustment');
+    const saveBtn = screen.getByRole('button', { name: /save resolution/i });
+
+    await user.click(saveBtn);
+    expect(saveBtn).toBeDisabled();
+    expect(patch).toHaveBeenCalledTimes(1);
+
+    finishPatch({
+      data: { id: 'e1111111-1111-1111-1111-111111111111', status: 'RESOLVED', version: 2 },
+      response: ok,
+    });
+
+    await waitFor(() => expect(screen.getByTestId('resolve-success-notice')).toBeInTheDocument());
   });
 });

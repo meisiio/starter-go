@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // newStubNeighborsWithDiscrepancies creates real HTTP stub servers for S2, S3, and S5
@@ -378,5 +381,82 @@ func TestConcurrentIdempotencyKey_TenRequestsOneEffect(t *testing.T) {
 	if afterJobs != beforeJobs+1 {
 		t.Fatalf("DB invariant violated: reconciliation_jobs count = %d, want %d (created %d jobs)",
 			afterJobs, beforeJobs+1, afterJobs-beforeJobs)
+	}
+}
+
+// Unit tests for PostgreSQL error mapping (SQLSTATE -> 409/422 Problem Details, never 500)
+// and bounded transaction retry (40001 / 40P01).
+func TestDBErrorMappingNeverReturns500ForConcurrencyErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"unique_violation 23505", &pq.Error{Code: "23505"}, http.StatusConflict, "CONFLICT"},
+		{"check_violation 23514", &pq.Error{Code: "23514"}, http.StatusUnprocessableEntity, "BUSINESS_RULE_VIOLATION"},
+		{"serialization_failure 40001", &pq.Error{Code: "40001"}, http.StatusConflict, "CONFLICT"},
+		{"deadlock_detected 40P01", &pq.Error{Code: "40P01"}, http.StatusConflict, "CONFLICT"},
+		{"lock_not_available 55P03", &pq.Error{Code: "55P03"}, http.StatusConflict, "CONFLICT"},
+		{"ErrConflict sentinel", ErrConflict, http.StatusConflict, "CONFLICT"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPatch, "/api/v1/exceptions/test/resolve", nil)
+			writeDBError(rec, req, tc.err, "Database Error")
+			lab5AssertProblem(t, rec, tc.wantStatus, tc.wantCode)
+		})
+	}
+}
+
+func TestWithTxRetryRetriesUpToThreeTimesAndReturnsErrConflict(t *testing.T) {
+	var attempts int
+	err := withTxRetry(context.Background(), 3, func(ctx context.Context) error {
+		attempts++
+		return &pq.Error{Code: "40001"}
+	})
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+
+	// Succeeds on 2nd attempt after a 40P01 deadlock.
+	attempts = 0
+	err = withTxRetry(context.Background(), 3, func(ctx context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return &pq.Error{Code: "40P01"}
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("want nil error on 2nd attempt, got err=%v attempts=%d", err, attempts)
+	}
+}
+
+func TestResolveExceptionStaleVersionReturns409(t *testing.T) {
+	srv, router := lab5SeededServer(t)
+
+	// Seeded exception e1111111-... starts OPEN with version=1.
+	// Sending stale version=99 must return 409 CONFLICT without modifying DB.
+	body := `{"action":"RESOLVED","notes":"stale edit","operator_username":"auditor_stale","version":99}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/exceptions/e1111111-1111-1111-1111-111111111111/resolve", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	lab5AssertProblem(t, rec, http.StatusConflict, "CONFLICT")
+
+	// DB status must remain OPEN and version must remain 1.
+	var status string
+	var version int
+	if err := srv.db.QueryRow(`SELECT status, version FROM exceptions WHERE id = 'e1111111-1111-1111-1111-111111111111'`).Scan(&status, &version); err != nil {
+		t.Fatalf("query exception: %v", err)
+	}
+	if status != "OPEN" || version != 1 {
+		t.Fatalf("got status=%s version=%d, want OPEN / 1", status, version)
 	}
 }
