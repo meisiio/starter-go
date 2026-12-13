@@ -301,6 +301,7 @@ type Discrepancy struct {
 	Description          string    `json:"description"`
 	ResolutionNotes      *string   `json:"resolution_notes"`
 	ResolvedBy           *string   `json:"resolved_by"`
+	Version              int       `json:"version"`
 	CreatedAt            time.Time `json:"created_at"`
 }
 
@@ -363,13 +364,17 @@ func (s *Server) initDB() error {
 		currency CHAR(3) NOT NULL DEFAULT 'IRR',
 		status VARCHAR(20) NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'UNDER_REVIEW', 'RESOLVED', 'DISMISSED')),
 		resolution_notes TEXT,
+		resolved_by VARCHAR(100),
+		version INT NOT NULL DEFAULT 1,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
+	ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS resolved_by VARCHAR(100);
+	ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1;
+
 	CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 	CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type);
 
 	-- Session 9: Idempotency-Key store (GEN-07)
 	CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -682,7 +687,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 		       status,
 		       expected_amount, actual_amount, difference_amount,
 		       format('%s: expected %s %s, actual %s', discrepancy_type, expected_amount, currency, actual_amount),
-		       resolution_notes, NULL::text, created_at
+		       resolution_notes, resolved_by, version, created_at
 		FROM exceptions`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
@@ -704,7 +709,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 		var ledgerAmt, gatewayAmt, diffAmt int64
 		if err := rows.Scan(&d.ID, &d.JobID, &d.TransactionReference, &d.Type, &d.Status,
 			&ledgerAmt, &gatewayAmt, &diffAmt, &d.Description,
-			&d.ResolutionNotes, &d.ResolvedBy, &d.CreatedAt); err != nil {
+			&d.ResolutionNotes, &d.ResolvedBy, &d.Version, &d.CreatedAt); err != nil {
 			logJSON("ERROR", s.cfg.ServiceName, correlationID(r), "list exceptions scan failed", map[string]any{"error": err.Error()})
 			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", "failed to read exceptions")
 			return
@@ -812,6 +817,8 @@ func main() {
 
 	// 3. GET /api/v1/exceptions (List discrepancies with pagination - GEN-09)
 	mux.HandleFunc("GET /api/v1/exceptions", srv.ListExceptionsHandler)
+	mux.HandleFunc("GET /api/v1/exceptions/{id}", srv.GetExceptionHandler)
+	mux.HandleFunc("PATCH /api/v1/exceptions/{id}/resolve", srv.ResolveExceptionHandler)
 
 	// 4. GET /api/v1/accounts/{id}/exceptions (Loop endpoint for Team 1 Consumer - KAN-12)
 	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.GetAccountExceptionsHandler)

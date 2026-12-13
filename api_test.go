@@ -21,6 +21,8 @@ func lab5Router(srv *Server) http.Handler {
 	mux.HandleFunc("GET /health", srv.HealthCheckHandler)
 	mux.HandleFunc("GET /ready", srv.ReadinessCheckHandler)
 	mux.HandleFunc("GET /api/v1/exceptions", srv.ListExceptionsHandler)
+	mux.HandleFunc("GET /api/v1/exceptions/{id}", srv.GetExceptionHandler)
+	mux.HandleFunc("PATCH /api/v1/exceptions/{id}/resolve", srv.ResolveExceptionHandler)
 	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.GetAccountExceptionsHandler)
 	mux.HandleFunc("POST /api/v1/reconciliation-runs", srv.TriggerJobHandler)
 	mux.HandleFunc("GET /api/v1/reconciliation-runs", srv.ListReconciliationJobsHandler)

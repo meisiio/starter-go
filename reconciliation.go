@@ -601,11 +601,19 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Insert newly detected discrepancies and write ExceptionOpened outbox events atomically.
-	// ON CONFLICT (reference_id, discrepancy_type) DO NOTHING guarantees RCN-NFR-02:
-	// re-running reconciliation over the same window never creates duplicate exceptions or events.
+	// Naive Check-then-Insert (deliberately vulnerable for Red CI demonstration of RCN-FR-05).
 	newEventsCount := 0
 	for _, disc := range outcome.Discrepancies {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(SELECT 1 FROM exceptions WHERE reference_id = $1 AND discrepancy_type = $2)
+		`, disc.ReferenceID, disc.DiscrepancyType).Scan(&exists); err != nil {
+			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to check existing exception", err.Error())
+			return
+		}
+		if exists {
+			continue
+		}
 		excID := uuid.NewString()
 		currency := disc.Currency
 		if currency == "" {
@@ -617,14 +625,9 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 				(id, job_id, account_id, reference_id, entry_id, discrepancy_type,
 				 expected_amount, actual_amount, difference_amount, currency, status, resolution_notes, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'OPEN', $11, $12, $12)
-			ON CONFLICT (reference_id, discrepancy_type) DO NOTHING
 			RETURNING id::text
 		`, excID, jobID, disc.AccountID, disc.ReferenceID, disc.EntryID, disc.DiscrepancyType,
 			disc.ExpectedAmount, disc.ActualAmount, disc.DifferenceAmount, currency, disc.Description, completedAt).Scan(&insertedID)
-		if errors.Is(err, sql.ErrNoRows) {
-			// Already recorded in a previous run for this window — skip outbox event (RCN-NFR-02).
-			continue
-		}
 		if err != nil {
 			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to persist exception", err.Error())
 			return
