@@ -55,12 +55,84 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
--- Deduplicate any pre-existing (reference_id, discrepancy_type) rows before enforcing UNIQUE index.
-DELETE FROM exceptions a
-USING exceptions b
-WHERE a.ctid > b.ctid
-  AND a.reference_id = b.reference_id
-  AND a.discrepancy_type = b.discrepancy_type;
+-- Additive audit archive table preserving any legacy duplicate exception rows before enforcing UNIQUE index.
+CREATE TABLE IF NOT EXISTS exceptions_dedup_archive (
+    id UUID PRIMARY KEY,
+    kept_exception_id UUID NOT NULL,
+    job_id UUID,
+    account_id UUID NOT NULL,
+    reference_id UUID NOT NULL,
+    entry_id UUID,
+    discrepancy_type VARCHAR(40) NOT NULL,
+    expected_amount BIGINT NOT NULL,
+    actual_amount BIGINT NOT NULL,
+    difference_amount BIGINT NOT NULL,
+    currency CHAR(3) NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    resolution_notes TEXT,
+    resolved_by VARCHAR(100),
+    version INT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Deterministic deduplication preserving the most progressed / resolved audit record
+-- (RESOLVED > DISMISSED > UNDER_REVIEW > OPEN, non-empty resolved_by/notes, highest version,
+-- latest updated_at, earliest created_at, deterministic id) and archiving removed rows.
+WITH ranked AS (
+    SELECT e.*,
+           ROW_NUMBER() OVER (
+               PARTITION BY e.reference_id, e.discrepancy_type
+               ORDER BY
+                   CASE e.status
+                       WHEN 'RESOLVED'     THEN 4
+                       WHEN 'DISMISSED'    THEN 3
+                       WHEN 'UNDER_REVIEW' THEN 2
+                       ELSE 1
+                   END DESC,
+                   (e.resolved_by IS NOT NULL AND e.resolved_by <> '') DESC,
+                   (e.resolution_notes IS NOT NULL AND e.resolution_notes <> '') DESC,
+                   e.version DESC,
+                   e.updated_at DESC,
+                   e.created_at ASC,
+                   e.id ASC
+           ) AS rn,
+           FIRST_VALUE(e.id) OVER (
+               PARTITION BY e.reference_id, e.discrepancy_type
+               ORDER BY
+                   CASE e.status
+                       WHEN 'RESOLVED'     THEN 4
+                       WHEN 'DISMISSED'    THEN 3
+                       WHEN 'UNDER_REVIEW' THEN 2
+                       ELSE 1
+                   END DESC,
+                   (e.resolved_by IS NOT NULL AND e.resolved_by <> '') DESC,
+                   (e.resolution_notes IS NOT NULL AND e.resolution_notes <> '') DESC,
+                   e.version DESC,
+                   e.updated_at DESC,
+                   e.created_at ASC,
+                   e.id ASC
+           ) AS kept_id
+    FROM exceptions e
+),
+archived AS (
+    INSERT INTO exceptions_dedup_archive (
+        id, kept_exception_id, job_id, account_id, reference_id, entry_id,
+        discrepancy_type, expected_amount, actual_amount, difference_amount,
+        currency, status, resolution_notes, resolved_by, version, created_at, updated_at
+    )
+    SELECT
+        id, kept_id, job_id, account_id, reference_id, entry_id,
+        discrepancy_type, expected_amount, actual_amount, difference_amount,
+        currency, status, resolution_notes, resolved_by, version, created_at, updated_at
+    FROM ranked
+    WHERE rn > 1
+    ON CONFLICT (id) DO NOTHING
+    RETURNING id
+)
+DELETE FROM exceptions
+WHERE id IN (SELECT id FROM ranked WHERE rn > 1);
 
 -- 4. Indexes & Constraints (Fast account lookups, cursor pagination, and RCN-FR-05 / RCN-NFR-02 dedup)
 CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);

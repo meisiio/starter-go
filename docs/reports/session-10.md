@@ -15,9 +15,9 @@
 
 سرویس با دو نمونه‌ی `rcn` (پورت `8086`) و `rcn-2` (پورت `9086`) متصل به یک پایگاه‌داده‌ی مشترک `postgres:16-alpine` اجرا شد و هر دو روی `GET /health` و `GET /ready` پاسخ `200` دادند.
 
-دستورهای اجراشده با `scripts/fire.sh`:
-- بخش بحرانی ۱: `bash scripts/fire.sh -n 10 -p 8086,9086 -u /api/v1/reconciliation-runs -d rcn_body.json -k unique`
-- بخش بحرانی ۲: `bash scripts/fire.sh -n 10 -X PATCH -p 8086,9086 -u /api/v1/exceptions/0da885c2-db9d-4f50-bce2-20f892eac4cc/resolve -d resolve_body.json -k none`
+دستورهای اجراشده با `scripts/fire.sh` (پورت‌های پیش‌فرض `8086,9086`)، به‌علاوه‌ی تست‌های خودکار دو نمونه در `concurrency_test.go` (`TestConcurrentTwoInstances_*`):
+- بخش بحرانی ۱: `bash scripts/fire.sh -n 10 -u /api/v1/reconciliation-runs -d rcn_body.json -k unique`
+- بخش بحرانی ۲: `bash scripts/fire.sh -n 10 -X PATCH -u /api/v1/exceptions/0da885c2-db9d-4f50-bce2-20f892eac4cc/resolve -d resolve_body.json -k none`
 
 | بخش بحرانی | تعداد درخواست | پاسخ‌ها (کد HTTP و تعداد) | پرس‌وجوی بررسی Invariant | نتیجه‌ی پرس‌وجو | درست است؟ |
 |---|---|---|---|---|---|
