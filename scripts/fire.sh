@@ -2,16 +2,16 @@
 # Send N requests at the same moment, split between two (or more) instances of your service.
 # Works in Git Bash on Windows, and on Linux/macOS. Needs only curl.
 #
-#   bash fire.sh -u /api/v1/holds -d body.json                     # 20 POSTs, unique Idempotency-Keys
-#   bash fire.sh -n 10 -u /api/v1/holds -d body.json -k same       # 10 POSTs, ONE shared key
-#   bash fire.sh -X PATCH -u /api/v1/exceptions/<id> -d body.json -H "Authorization: Bearer <token>"
+#   bash scripts/fire.sh -n 10 -u /api/v1/reconciliation-runs -d body.json            # 10 POSTs across 8086,9086, unique Idempotency-Keys
+#   bash scripts/fire.sh -n 10 -u /api/v1/reconciliation-runs -d body.json -k same    # 10 POSTs, ONE shared key
+#   bash scripts/fire.sh -n 10 -X PATCH -u /api/v1/exceptions/<id>/resolve -d body.json -k none
 #
 # Options:
 #   -u PATH    request path (required)
 #   -d FILE    JSON body file; "{i}" in it is replaced by the request number, "{run}" by a run id
 #   -n N       number of requests (default 20)
 #   -X METHOD  HTTP method (default POST)
-#   -p PORTS   comma-separated host ports, used in turn (default 8082,9082)
+#   -p PORTS   comma-separated host ports, used in turn (default 8086,9086)
 #   -b HOST    base URL without port (default http://localhost)
 #   -k MODE    Idempotency-Key: "unique" (default), "same", or "none"
 #   -H HEADER  extra header, can be repeated
@@ -20,7 +20,7 @@
 # fire-results/<run>/ so you can see what each request got. Then check the invariant in the database.
 set -euo pipefail
 
-n=20; method=POST; ports=8082,9082; base=http://localhost; keymode=unique; path=""; body=""
+n=20; method=POST; ports=8086,9086; base=http://localhost; keymode=unique; path=""; body=""
 headers=()
 while getopts "u:d:n:X:p:b:k:H:" opt; do
   case $opt in

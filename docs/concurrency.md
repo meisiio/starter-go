@@ -24,7 +24,7 @@
 
 **سازوکار رفع:** قید `UNIQUE` روی `(reference_id, discrepancy_type)` به‌همراه `INSERT INTO exceptions (...) ON CONFLICT (reference_id, discrepancy_type) DO NOTHING RETURNING id::text`، مرتب‌سازی قطعی آرایه‌ی `outcome.Discrepancies` پیش از تراکنش با `sort.Slice` (جهت جلوگیری از Deadlock در درج موازی چند ردیف) و تکرار محدود تراکنش (`withTxRetry`, حداکثر ۳ بار برای `40001`/`40P01`) در `reconciliation.go` (`TriggerJobHandler`) و `db_concurrency.go`.
 
-**قید پایگاه‌داده (خط آخر دفاع):** `CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type)` در `scripts/schema_and_seed.sql` و `initDB()` در `main.go` (با پاک‌سازی خودکار ردیف‌های تکراری احتمالی پیش از ساخت ایندکس).
+**قید پایگاه‌داده (خط آخر دفاع):** `CREATE UNIQUE INDEX IF NOT EXISTS idx_exceptions_ref_type ON exceptions(reference_id, discrepancy_type)` در `scripts/schema_and_seed.sql` و `initDB()` در `main.go`؛ پیش از ایجاد ایندکس یکتا، پاک‌سازی قطعی با `ROW_NUMBER()` اولویت‌دار (`RESOLVED > DISMISSED > UNDER_REVIEW > OPEN`، داشتن `resolved_by`/`resolution_notes`، بالاترین `version` و تازه‌ترین `updated_at`) انجام می‌شود و ردیف‌های تکراری حذف‌شده جهت حفظ کامل تاریخچه‌ی ممیزی در جدول افزودنی `exceptions_dedup_archive` بایگانی می‌گردند (`TestMigrationDeduplicationPreservesResolvedHistory`).
 
 **رفتار در Conflict:** در درج مغایرت، تداخل با `ON CONFLICT DO NOTHING` به شکل Idempotent نادیده گرفته می‌شود (و رخداد Outbox تکراری ثبت نمی‌شود). در صورت رخداد خطای `40001` یا `40P01` کل تراکنش حداکثر ۳ بار با مکث تصادفی کوتاه تکرار می‌شود و در صورت تداوم یا وقوع `23505`/`55P03` پاسخ `409 CONFLICT` (قالب RFC 9457 Problem Details، هرگز `500`) برگردانده می‌شود.
 
@@ -34,7 +34,7 @@
 
 **اجرای سبز پس از رفع:** https://github.com/meisiio/starter-go/actions/runs/49156690238 (۱۰ تکرار در CI با `-count=10 -race`، به علاوه ۲۰ تکرار محلی با `-count=20 -race`: `ok example.com/softwarelab/starter 5.647s`).
 
-**نتیجه با دو نمونه از سرویس:** ۱۰ درخواست هم‌زمان (۵ به پورت `8086` و ۵ به پورت `9086`) با `scripts/fire.sh -n 10 -p 8086,9086 -u /api/v1/reconciliation-runs -d rcn_body.json -k unique`: ۱۰ پاسخ `201` (۵ روی `8086` و ۵ روی `9086`)؛ نتیجه‌ی پایگاه‌داده: `total_exceptions = 10`، `unique_pairs = 10`، `duplicate_pairs = 0`، `outbox_events = 10`.
+**نتیجه با دو نمونه از سرویس:** هم در تست خودکار یکپارچگی دو نمونه (`TestConcurrentTwoInstances_ReconciliationRuns_NoDuplicateExceptions` با دو `Server` و دو Connection Pool مستقل) و هم با اجرای واقعی روی Compose (`scripts/fire.sh -n 10 -u /api/v1/reconciliation-runs -d rcn_body.json -k unique` روی پورت‌های پیش‌فرض `8086,9086`): ۱۰ پاسخ `201` (۵ روی `8086` و ۵ روی `9086`)؛ نتیجه‌ی پایگاه‌داده: `total_exceptions = 10`، `unique_pairs = 10`، `duplicate_pairs = 0`، `outbox_events = 10`.
 
 ---
 
@@ -73,4 +73,4 @@
 
 **اجرای سبز پس از رفع:** https://github.com/meisiio/starter-go/actions/runs/49156690238 (۱۰ تکرار در CI با `-count=10 -race`، به علاوه ۲۰ تکرار محلی با `-count=20 -race`: `ok example.com/softwarelab/starter 5.647s`).
 
-**نتیجه با دو نمونه از سرویس:** ۱۰ درخواست هم‌زمان (۵ به پورت `8086` و ۵ به پورت `9086`) با `scripts/fire.sh -n 10 -X PATCH -p 8086,9086 -u /api/v1/exceptions/<id>/resolve -d resolve_body.json -k none`: دقیقاً ۱ پاسخ `200` (روی پورت `9086`) و ۹ پاسخ `409` (۵ روی `8086` و ۴ روی `9086`)؛ نتیجه‌ی پایگاه‌داده: `status = RESOLVED`، `version = 2`، `resolved_by = auditor_1`، `resolution_notes = Two-instance concurrent resolution #1` (منطبق با پاسخ `200`).
+**نتیجه با دو نمونه از سرویس:** هم در تست خودکار یکپارچگی دو نمونه (`TestConcurrentTwoInstances_ResolveException_OnlyOneWins` با دو `Server` و دو Connection Pool مستقل) و هم با اجرای واقعی روی Compose (`scripts/fire.sh -n 10 -X PATCH -u /api/v1/exceptions/<id>/resolve -d resolve_body.json -k none` روی پورت‌های پیش‌فرض `8086,9086`): دقیقاً ۱ پاسخ `200` (روی پورت `9086`) و ۹ پاسخ `409` (۵ روی `8086` و ۴ روی `9086`)؛ نتیجه‌ی پایگاه‌داده: `status = RESOLVED`، `version = 2`، `resolved_by = auditor_1`، `resolution_notes = Two-instance concurrent resolution #1` (منطبق با پاسخ `200`).
