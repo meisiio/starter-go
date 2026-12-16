@@ -405,11 +405,17 @@ func reconcileRecords(
 			}
 		}
 	} else if s2OK {
-		// Partial run with S2 available (e.g. S5 unavailable — Scenario 1): count checked ledger entries.
-		for _, entry := range entries {
+		// Partial run with S2 available but S5 down (Scenario 1). External transfers could not
+		// be verified, so they are neither checked nor matched.
+		for ref, entry := range ledgerByRef {
+			if entry.EntryType == "TRANSFER_EXTERNAL" {
+				continue
+			}
 			outcome.TotalChecked++
-			outcome.MatchedCount++
-			outcome.TotalAmountReconciled += entry.TotalAmount
+			if !suspect[ref] {
+				outcome.MatchedCount++
+				outcome.TotalAmountReconciled += entry.TotalAmount
+			}
 		}
 	}
 

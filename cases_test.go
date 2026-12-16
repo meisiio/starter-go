@@ -44,3 +44,14 @@ func TestReconcileFailedTransferThatWasPostedIsNotMatched(t *testing.T) {
 		t.Fatalf("unexpected outcome: %+v", o)
 	}
 }
+
+func TestReconcileUnverifiedExternalIsNotMatchedWhenS5Down(t *testing.T) {
+	e := []JournalEntryDto{
+		{ID: "a", EntryType: "TRANSFER_EXTERNAL", TotalAmount: 100},
+		{ID: "b", EntryType: "TRANSFER_INTERNAL", TotalAmount: 7},
+	}
+	o := reconcileRecords(e, true, nil, true, nil, false)
+	if o.Status != "PARTIAL" || o.MatchedCount != 1 || o.TotalAmountReconciled != 7 {
+		t.Fatalf("unexpected outcome: %+v", o)
+	}
+}
