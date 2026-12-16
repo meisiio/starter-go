@@ -1,10 +1,38 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+func call(h http.Handler, method, path, key, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func wantStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, want, rec.Body.String())
+	}
+}
+
+func TestDocsAreEmbedded(t *testing.T) {
+	t.Chdir(t.TempDir())
+	h := (&Server{}).routes()
+	for _, p := range []string{"/docs/openapi.yaml", "/docs/swagger.yaml", "/docs/swagger.json"} {
+		wantStatus(t, call(h, "GET", p, "", ""), 200)
+	}
+}
 
 func TestTehranBusinessDates(t *testing.T) {
 	at := func(s string) time.Time {

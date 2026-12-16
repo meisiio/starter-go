@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"embed"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,31 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 )
+
+// @title           LabBank - S6-RCN Reconciliation & Exceptions Service API
+// @version         1.0.0
+// @description     Official OpenAPI Specification for LabBank Reconciliation & Exceptions Service (S6-RCN).
+// @contact.name    reza.shalchian
+// @contact.email   rezammh823@gmail.com
+// @host            localhost:8086
+// @BasePath        /
+
+// API documents are compiled into the binary: the runtime image is FROM scratch.
+//
+//go:embed openapi/reconciliation.yaml docs/swagger.yaml docs/swagger.json
+var docFiles embed.FS
+
+func serveDoc(path, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := docFiles.ReadFile(path)
+		if err != nil {
+			writeProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found", "document not available")
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write(data)
+	}
+}
 
 // @title           LabBank - S6-RCN Reconciliation & Exceptions Service API
 // @version         1.0.0
@@ -914,6 +940,22 @@ func main() {
 		})
 	}
 
+	handler := srv.routes()
+
+	server := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	logJSON("INFO", cfg.ServiceName, "", fmt.Sprintf("Service S6-RCN starting on %s", cfg.ListenAddr), nil)
+	log.Fatal(server.ListenAndServe())
+}
+
+// routes builds the complete HTTP handler of the service.
+func (srv *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 
 	// 1. GET /health (Liveness health check - GEN-10)
@@ -941,19 +983,10 @@ func main() {
 	// 6. Ledger trial balance audit endpoint (upstream S2 check)
 	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
 
-	// 7. Serve OpenAPI & Swagger files
-	mux.HandleFunc("GET /docs/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		http.ServeFile(w, r, "openapi/reconciliation.yaml")
-	})
-	mux.HandleFunc("GET /docs/swagger.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		http.ServeFile(w, r, "docs/swagger.yaml")
-	})
-	mux.HandleFunc("GET /docs/swagger.json", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		http.ServeFile(w, r, "docs/swagger.json")
-	})
+	// 7. OpenAPI & Swagger files
+	mux.HandleFunc("GET /docs/openapi.yaml", serveDoc("openapi/reconciliation.yaml", "text/yaml; charset=utf-8"))
+	mux.HandleFunc("GET /docs/swagger.yaml", serveDoc("docs/swagger.yaml", "text/yaml; charset=utf-8"))
+	mux.HandleFunc("GET /docs/swagger.json", serveDoc("docs/swagger.json", "application/json; charset=utf-8"))
 
 	// 6. Serve Swagger UI at /swagger/
 	mux.HandleFunc("GET /swagger/", func(w http.ResponseWriter, r *http.Request) {
@@ -999,16 +1032,5 @@ func main() {
 		w.Write([]byte(html))
 	})
 
-	handler := srv.correlationMiddleware(corsMiddleware(mux))
-
-	server := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-
-	logJSON("INFO", cfg.ServiceName, "", fmt.Sprintf("Service S6-RCN starting on %s", cfg.ListenAddr), nil)
-	log.Fatal(server.ListenAndServe())
+	return srv.correlationMiddleware(corsMiddleware(mux))
 }
