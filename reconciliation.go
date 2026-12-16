@@ -204,15 +204,30 @@ func reconcileRecords(
 			strings.Join(outcome.MissingSources, ", "))
 	}
 
-	// Index S2 entries by reference_id (fallback to entry ID).
+	// Index S2 entries by reference_id (fallback to entry ID). A REVERSAL may share the
+	// reference of the entry it corrects; the original entry is the one we compare.
 	ledgerByRef := make(map[string]JournalEntryDto, len(entries))
+	type postingKey struct{ ref, entryType string }
+	postings := make(map[postingKey][]JournalEntryDto)
+	seenEntryIDs := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		if seenEntryIDs[e.ID] {
+			continue // the same row delivered twice (e.g. across pages) is not a double posting
+		}
+		seenEntryIDs[e.ID] = true
 		ref := e.ID
 		if e.ReferenceID != nil && *e.ReferenceID != "" {
 			ref = *e.ReferenceID
 		}
-		ledgerByRef[ref] = e
+		k := postingKey{ref, e.EntryType}
+		postings[k] = append(postings[k], e)
+		if prev, ok := ledgerByRef[ref]; !ok || (prev.EntryType == "REVERSAL" && e.EntryType != "REVERSAL") {
+			ledgerByRef[ref] = e
+		}
 	}
+
+	// References that already failed a check and therefore must never be counted as matched.
+	suspect := make(map[string]bool)
 
 	seenDiscrepancies := make(map[string]bool)
 	addDiscrepancy := func(d DetectedDiscrepancy) {
@@ -232,6 +247,63 @@ func reconcileRecords(
 			}
 		}
 		return defaultAccountID
+	}
+
+	// 0a. The same reference posted more than once with the same entry type.
+	if s2OK {
+		for k, group := range postings {
+			if len(group) < 2 || k.entryType == "REVERSAL" {
+				continue
+			}
+			suspect[k.ref] = true
+			first := ledgerByRef[k.ref]
+			var sum int64
+			for _, e := range group {
+				sum += e.TotalAmount
+			}
+			entryID := deterministicUUID(first.ID)
+			addDiscrepancy(DetectedDiscrepancy{
+				AccountID:        accountFromEntry(first),
+				ReferenceID:      deterministicUUID(k.ref),
+				EntryID:          &entryID,
+				DiscrepancyType:  "DUPLICATE_ENTRY",
+				ExpectedAmount:   first.TotalAmount,
+				ActualAmount:     sum,
+				DifferenceAmount: first.TotalAmount - sum,
+				Currency:         "IRR",
+				Description:      fmt.Sprintf("Reference %s is posted %d times in S2 ledger as %s (total %d IRR)", k.ref, len(group), k.entryType, sum),
+			})
+		}
+	}
+
+	// 0b. S3 (Payments) vs S2 (Ledger): amount of completed transfers, and failed transfers that were posted.
+	if s2OK && s3OK {
+		for _, tr := range transfers {
+			entry, inS2 := ledgerByRef[tr.ID]
+			if !inS2 {
+				continue
+			}
+			switch tr.Status {
+			case "COMPLETED":
+				if entry.TotalAmount != tr.Amount.Amount {
+					suspect[tr.ID] = true
+					entryID := deterministicUUID(entry.ID)
+					addDiscrepancy(DetectedDiscrepancy{
+						AccountID:        accountFromEntry(entry),
+						ReferenceID:      deterministicUUID(tr.ID),
+						EntryID:          &entryID,
+						DiscrepancyType:  "AMOUNT_MISMATCH",
+						ExpectedAmount:   entry.TotalAmount,
+						ActualAmount:     tr.Amount.Amount,
+						DifferenceAmount: entry.TotalAmount - tr.Amount.Amount,
+						Currency:         "IRR",
+						Description:      fmt.Sprintf("Amount mismatch for %s: S2 ledger=%d IRR vs S3 payment=%d IRR", tr.ID, entry.TotalAmount, tr.Amount.Amount),
+					})
+				}
+			case "FAILED", "REJECTED":
+				suspect[tr.ID] = true
+			}
+		}
 	}
 
 	// 1. Reconcile S2 (Ledger) vs S5 (Settlement) when both are available.
@@ -266,8 +338,10 @@ func reconcileRecords(
 					})
 				} else {
 					outcome.TotalChecked++
-					outcome.MatchedCount++
-					outcome.TotalAmountReconciled += entry.TotalAmount
+					if !suspect[ref] {
+						outcome.MatchedCount++
+						outcome.TotalAmountReconciled += entry.TotalAmount
+					}
 				}
 				continue
 			}
@@ -304,7 +378,7 @@ func reconcileRecords(
 					Currency:         "IRR",
 					Description:      fmt.Sprintf("Status conflict for %s: posted in S2 ledger but %s in S5 settlement", ref, stlTx.Status),
 				})
-			} else {
+			} else if !suspect[ref] {
 				outcome.MatchedCount++
 				outcome.TotalAmountReconciled += entry.TotalAmount
 			}

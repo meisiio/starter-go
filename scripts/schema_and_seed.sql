@@ -134,6 +134,10 @@ archived AS (
 DELETE FROM exceptions
 WHERE id IN (SELECT id FROM ranked WHERE rn > 1);
 
+ALTER TABLE exceptions DROP CONSTRAINT IF EXISTS exceptions_discrepancy_type_check;
+ALTER TABLE exceptions ADD CONSTRAINT exceptions_discrepancy_type_check
+    CHECK (discrepancy_type IN ('AMOUNT_MISMATCH', 'MISSING_IN_LEDGER', 'MISSING_IN_SETTLEMENT', 'STATUS_CONFLICT', 'DUPLICATE_ENTRY'));
+
 -- 4. Indexes & Constraints (Fast account lookups, cursor pagination, and RCN-FR-05 / RCN-NFR-02 dedup)
 CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
