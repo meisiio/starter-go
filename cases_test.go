@@ -6,8 +6,14 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+)
+
+const (
+	openSeedID   = "e1111111-1111-1111-1111-111111111111" // OPEN in seed data
+	reviewSeedID = "e2222222-2222-2222-2222-222222222222" // UNDER_REVIEW in seed data
 )
 
 func casesServer(t *testing.T) (*Server, http.Handler) {
@@ -33,6 +39,179 @@ func wantStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 	t.Helper()
 	if rec.Code != want {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, want, rec.Body.String())
+	}
+}
+
+func propose(t *testing.T, h http.Handler, excID, by string) CorrectionProposal {
+	t.Helper()
+	rec := call(h, "POST", "/api/v1/exceptions/"+excID+"/correction-proposals", "",
+		`{"action_type":"LEDGER_ADJUSTMENT","amount":{"amount":500000,"currency":"IRR"},"reason":"fee difference","operator_username":"`+by+`"}`)
+	wantStatus(t, rec, http.StatusCreated)
+	var p CorrectionProposal
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func decision(by string) string { return `{"operator_username":"` + by + `","notes":"checked"}` }
+
+func TestCaseStartReview(t *testing.T) {
+	_, h := casesServer(t)
+	path := "/api/v1/exceptions/" + openSeedID + "/review"
+	wantStatus(t, call(h, "POST", path, "", `{"operator_username":"ali","version":99}`), 409)
+	rec := call(h, "POST", path, "", `{"operator_username":"ali","version":1}`)
+	wantStatus(t, rec, 200)
+	var d Discrepancy
+	_ = json.Unmarshal(rec.Body.Bytes(), &d)
+	if d.Status != "UNDER_REVIEW" || d.Version != 2 || d.AccountID == "" || d.ResolvedBy != nil {
+		t.Fatalf("unexpected case: %+v", d)
+	}
+	wantStatus(t, call(h, "POST", path, "", `{"operator_username":"ali"}`), 409)
+}
+
+func TestCaseProposalApprovedBySecondOperator(t *testing.T) {
+	srv, h := casesServer(t)
+	p := propose(t, h, openSeedID, "ali")
+	base := "/api/v1/correction-proposals/" + p.ID
+
+	var status string
+	if err := srv.db.QueryRow(`SELECT status FROM exceptions WHERE id = $1`, openSeedID).Scan(&status); err != nil || status != "UNDER_REVIEW" {
+		t.Fatalf("after proposing: status=%q err=%v", status, err)
+	}
+	wantStatus(t, call(h, "POST", base+"/approve", "", decision(" ALI ")), 403)
+	wantStatus(t, call(h, "POST", base+"/approve", "", decision("sara")), 200)
+
+	if err := srv.db.QueryRow(`SELECT status FROM exceptions WHERE id = $1`, openSeedID).Scan(&status); err != nil || status != "RESOLVED" {
+		t.Fatalf("after approval: status=%q err=%v", status, err)
+	}
+	var events int
+	if err := srv.db.QueryRow(`SELECT count(*) FROM outbox WHERE routing_key = $1`, RoutingKeyCorrectionApproved).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("outbox events=%d err=%v", events, err)
+	}
+	wantStatus(t, call(h, "POST", base+"/reject", "", decision("sara")), 409)
+}
+
+func TestCaseProposalRejectedThenReproposed(t *testing.T) {
+	_, h := casesServer(t)
+	p := propose(t, h, reviewSeedID, "ali")
+	wantStatus(t, call(h, "POST", "/api/v1/correction-proposals/"+p.ID+"/reject", "", decision("sara")), 200)
+	propose(t, h, reviewSeedID, "ali")
+
+	list := "/api/v1/exceptions/" + reviewSeedID + "/correction-proposals"
+	rec := call(h, "GET", list+"?limit=1", "", "")
+	wantStatus(t, rec, 200)
+	var page struct {
+		Items      []CorrectionProposal `json:"items"`
+		NextCursor *string              `json:"next_cursor"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if len(page.Items) != 1 || page.Items[0].Status != "REJECTED" || page.NextCursor == nil {
+		t.Fatalf("first page: %s", rec.Body)
+	}
+	rec = call(h, "GET", list+"?limit=1&cursor="+*page.NextCursor, "", "")
+	wantStatus(t, rec, 200)
+	page.NextCursor = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if len(page.Items) != 1 || page.Items[0].Status != "PENDING" || page.NextCursor != nil {
+		t.Fatalf("second page: %s", rec.Body)
+	}
+}
+
+func TestCasePendingProposalBlocksSecondProposalAndDirectResolve(t *testing.T) {
+	_, h := casesServer(t)
+	propose(t, h, openSeedID, "ali")
+	wantStatus(t, call(h, "POST", "/api/v1/exceptions/"+openSeedID+"/correction-proposals", "",
+		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1,"currency":"IRR"},"reason":"x","operator_username":"reza"}`), 409)
+	wantStatus(t, call(h, "PATCH", "/api/v1/exceptions/"+openSeedID+"/resolve", "",
+		`{"action":"RESOLVED","notes":"bypass","operator_username":"ali"}`), 409)
+}
+
+func TestCaseProposalValidationAndNotFound(t *testing.T) {
+	_, h := casesServer(t)
+	path := "/api/v1/exceptions/" + openSeedID + "/correction-proposals"
+	for _, body := range []string{
+		`{`,
+		`{"action_type":"NOPE","amount":{"amount":1,"currency":"IRR"},"reason":"x","operator_username":"a"}`,
+		`{"action_type":"LEDGER_REVERSAL","reason":"x","operator_username":"a"}`,
+		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1.5,"currency":"IRR"},"reason":"x","operator_username":"a"}`,
+		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":-1,"currency":"IRR"},"reason":"x","operator_username":"a"}`,
+		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1,"currency":"IRR"},"reason":" ","operator_username":"a"}`,
+		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1,"currency":"IRR"},"reason":"x"}`,
+	} {
+		wantStatus(t, call(h, "POST", path, "", body), 400)
+	}
+	missing := "99999999-9999-4999-8999-999999999999"
+	wantStatus(t, call(h, "GET", "/api/v1/correction-proposals/"+missing, "", ""), 404)
+	wantStatus(t, call(h, "GET", "/api/v1/exceptions/"+missing+"/correction-proposals", "", ""), 404)
+	wantStatus(t, call(h, "POST", "/api/v1/correction-proposals/"+missing+"/approve", "", decision("a")), 404)
+}
+
+func TestCaseIdempotencyOnProposalAndResolve(t *testing.T) {
+	srv, h := casesServer(t)
+	path := "/api/v1/exceptions/" + openSeedID + "/correction-proposals"
+	body := `{"action_type":"LEDGER_ADJUSTMENT","amount":{"amount":5,"currency":"IRR"},"reason":"x","operator_username":"ali"}`
+	a, b := call(h, "POST", path, "k1", body), call(h, "POST", path, "k1", body)
+	wantStatus(t, a, 201)
+	wantStatus(t, b, 201)
+	var pa, pb CorrectionProposal
+	_ = json.Unmarshal(a.Body.Bytes(), &pa)
+	_ = json.Unmarshal(b.Body.Bytes(), &pb)
+	if pa.ID == "" || pa.ID != pb.ID {
+		t.Fatalf("replay returned a different proposal: %s vs %s", a.Body, b.Body)
+	}
+	rec := call(h, "POST", path, "k1", strings.Replace(body, `"x"`, `"y"`, 1))
+	wantStatus(t, rec, 409)
+	if !strings.Contains(rec.Body.String(), "IDEMPOTENCY_KEY_REUSED") {
+		t.Fatalf("body: %s", rec.Body)
+	}
+	var n int
+	if err := srv.db.QueryRow(`SELECT count(*) FROM correction_proposals`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("proposals=%d err=%v", n, err)
+	}
+
+	resolve := "/api/v1/exceptions/" + reviewSeedID + "/resolve"
+	rb := `{"action":"DISMISSED","notes":"timing","operator_username":"ali"}`
+	wantStatus(t, call(h, "PATCH", resolve, "k2", rb), 200)
+	wantStatus(t, call(h, "PATCH", resolve, "k2", rb), 200)
+	wantStatus(t, call(h, "PATCH", resolve, "", rb), 409)
+}
+
+func TestConcurrentApproveAndReject_OnlyOneDecisionWins(t *testing.T) {
+	srv, h := casesServer(t)
+	p := propose(t, h, openSeedID, "ali")
+	var wg sync.WaitGroup
+	codes := make(chan int, 10)
+	start := make(chan struct{})
+	for i := 0; i < 10; i++ {
+		verb := []string{"approve", "reject"}[i%2]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			codes <- call(h, "POST", "/api/v1/correction-proposals/"+p.ID+"/"+verb, "", decision("sara")).Code
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(codes)
+	got := map[int]int{}
+	for c := range codes {
+		got[c]++
+	}
+	if got[200] != 1 || got[409] != 9 {
+		t.Fatalf("status codes = %v, want one 200 and nine 409", got)
+	}
+	var status string
+	var events int
+	if err := srv.db.QueryRow(`SELECT status FROM correction_proposals WHERE id = $1`, p.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.QueryRow(`SELECT count(*) FROM outbox WHERE routing_key = $1`, RoutingKeyCorrectionApproved).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if (status == "APPROVED") != (events == 1) {
+		t.Fatalf("proposal is %s but %d approval events were enqueued", status, events)
 	}
 }
 

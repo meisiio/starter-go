@@ -138,6 +138,26 @@ ALTER TABLE exceptions DROP CONSTRAINT IF EXISTS exceptions_discrepancy_type_che
 ALTER TABLE exceptions ADD CONSTRAINT exceptions_discrepancy_type_check
     CHECK (discrepancy_type IN ('AMOUNT_MISMATCH', 'MISSING_IN_LEDGER', 'MISSING_IN_SETTLEMENT', 'STATUS_CONFLICT', 'DUPLICATE_ENTRY'));
 
+-- Correction proposals: a second human must approve before a case is closed by a correction.
+CREATE TABLE IF NOT EXISTS correction_proposals (
+    id             UUID         PRIMARY KEY,
+    exception_id   UUID         NOT NULL REFERENCES exceptions(id),
+    action_type    VARCHAR(40)  NOT NULL CHECK (action_type IN ('LEDGER_ADJUSTMENT', 'LEDGER_REVERSAL', 'SETTLEMENT_FOLLOW_UP')),
+    amount         BIGINT       NOT NULL CHECK (amount >= 0),
+    currency       CHAR(3)      NOT NULL DEFAULT 'IRR',
+    reason         TEXT         NOT NULL,
+    status         VARCHAR(20)  NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+    proposed_by    VARCHAR(100) NOT NULL,
+    decided_by     VARCHAR(100),
+    decision_notes TEXT,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    decided_at     TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS correction_proposals_one_pending
+    ON correction_proposals (exception_id) WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS correction_proposals_by_exception
+    ON correction_proposals (exception_id, created_at, id);
+
 -- 4. Indexes & Constraints (Fast account lookups, cursor pagination, and RCN-FR-05 / RCN-NFR-02 dedup)
 CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);

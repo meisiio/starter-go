@@ -19,14 +19,6 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// @title           LabBank - S6-RCN Reconciliation & Exceptions Service API
-// @version         1.0.0
-// @description     Official OpenAPI Specification for LabBank Reconciliation & Exceptions Service (S6-RCN).
-// @contact.name    reza.shalchian
-// @contact.email   rezammh823@gmail.com
-// @host            localhost:8086
-// @BasePath        /
-
 // API documents are compiled into the binary: the runtime image is FROM scratch.
 //
 //go:embed openapi/reconciliation.yaml docs/swagger.yaml docs/swagger.json
@@ -319,6 +311,7 @@ type Money struct {
 type Discrepancy struct {
 	ID                   string    `json:"id"`
 	JobID                string    `json:"job_id"`
+	AccountID            string    `json:"account_id"`
 	TransactionReference string    `json:"transaction_reference"`
 	Type                 string    `json:"type"`
 	Status               string    `json:"status"`
@@ -497,6 +490,25 @@ func (s *Server) initDB() error {
 	ALTER TABLE exceptions DROP CONSTRAINT IF EXISTS exceptions_discrepancy_type_check;
 	ALTER TABLE exceptions ADD CONSTRAINT exceptions_discrepancy_type_check
 		CHECK (discrepancy_type IN ('AMOUNT_MISMATCH', 'MISSING_IN_LEDGER', 'MISSING_IN_SETTLEMENT', 'STATUS_CONFLICT', 'DUPLICATE_ENTRY'));
+
+	CREATE TABLE IF NOT EXISTS correction_proposals (
+		id             UUID         PRIMARY KEY,
+		exception_id   UUID         NOT NULL REFERENCES exceptions(id),
+		action_type    VARCHAR(40)  NOT NULL CHECK (action_type IN ('LEDGER_ADJUSTMENT', 'LEDGER_REVERSAL', 'SETTLEMENT_FOLLOW_UP')),
+		amount         BIGINT       NOT NULL CHECK (amount >= 0),
+		currency       CHAR(3)      NOT NULL DEFAULT 'IRR',
+		reason         TEXT         NOT NULL,
+		status         VARCHAR(20)  NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+		proposed_by    VARCHAR(100) NOT NULL,
+		decided_by     VARCHAR(100),
+		decision_notes TEXT,
+		created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+		decided_at     TIMESTAMPTZ
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS correction_proposals_one_pending
+		ON correction_proposals (exception_id) WHERE status = 'PENDING';
+	CREATE INDEX IF NOT EXISTS correction_proposals_by_exception
+		ON correction_proposals (exception_id, created_at, id);
 
 	CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 	CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
@@ -805,6 +817,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 	query := `
 		SELECT id,
 		       COALESCE(job_id::text, ''),
+		       account_id::text,
 		       reference_id::text,
 		       CASE discrepancy_type
 		            WHEN 'MISSING_IN_SETTLEMENT' THEN 'MISSING_IN_GATEWAY'
@@ -834,7 +847,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var d Discrepancy
 		var ledgerAmt, gatewayAmt, diffAmt int64
-		if err := rows.Scan(&d.ID, &d.JobID, &d.TransactionReference, &d.Type, &d.Status,
+		if err := rows.Scan(&d.ID, &d.JobID, &d.AccountID, &d.TransactionReference, &d.Type, &d.Status,
 			&ledgerAmt, &gatewayAmt, &diffAmt, &d.Description,
 			&d.ResolutionNotes, &d.ResolvedBy, &d.Version, &d.CreatedAt); err != nil {
 			logJSON("ERROR", s.cfg.ServiceName, correlationID(r), "list exceptions scan failed", map[string]any{"error": err.Error()})
@@ -983,7 +996,15 @@ func (srv *Server) routes() http.Handler {
 	// 6. Ledger trial balance audit endpoint (upstream S2 check)
 	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
 
-	// 7. OpenAPI & Swagger files
+	// 7. Case handling and human-approved correction proposals
+	mux.HandleFunc("POST /api/v1/exceptions/{id}/review", srv.StartReviewHandler)
+	mux.HandleFunc("POST /api/v1/exceptions/{id}/correction-proposals", srv.CreateProposalHandler)
+	mux.HandleFunc("GET /api/v1/exceptions/{id}/correction-proposals", srv.ListProposalsHandler)
+	mux.HandleFunc("GET /api/v1/correction-proposals/{id}", srv.GetProposalHandler)
+	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/approve", srv.ApproveProposalHandler)
+	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/reject", srv.RejectProposalHandler)
+
+	// 8. OpenAPI & Swagger files
 	mux.HandleFunc("GET /docs/openapi.yaml", serveDoc("openapi/reconciliation.yaml", "text/yaml; charset=utf-8"))
 	mux.HandleFunc("GET /docs/swagger.yaml", serveDoc("docs/swagger.yaml", "text/yaml; charset=utf-8"))
 	mux.HandleFunc("GET /docs/swagger.json", serveDoc("docs/swagger.json", "application/json; charset=utf-8"))
