@@ -843,7 +843,8 @@ func main() {
 	cfg := loadConfig()
 
 	// Connect to PostgreSQL
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+	// timezone=UTC: timestamps are returned in UTC regardless of the server default (GEN-05).
+	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s&timezone=UTC",
 		cfg.DBUser, cfg.DBPassword, cfg.DBHost, cfg.DBPort, cfg.DBName, cfg.DBSSLMode)
 
 	db, err := sql.Open("postgres", connStr)
@@ -873,16 +874,21 @@ func main() {
 		s5Client: s5Client,
 	}
 
-	// Try verifying DB connection
-	if err := db.Ping(); err != nil {
-		logJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("Database ping failed (will retry on /ready): %v", err), nil)
+	// Migrate the schema. If PostgreSQL is not reachable yet, keep retrying in the background
+	// so the service becomes usable without a restart once the database comes up.
+	if err := srv.initDB(); err != nil {
+		logJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("DB schema init failed, retrying in background: %v", err), nil)
+		go func() {
+			for {
+				time.Sleep(3 * time.Second)
+				if err := srv.initDB(); err == nil {
+					logJSON("INFO", cfg.ServiceName, "", "Database tables initialized and verified", nil)
+					return
+				}
+			}
+		}()
 	} else {
-		logJSON("INFO", cfg.ServiceName, "", "Connected successfully to PostgreSQL", nil)
-		if err := srv.initDB(); err != nil {
-			logJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("DB schema init warning: %v", err), nil)
-		} else {
-			logJSON("INFO", cfg.ServiceName, "", "Database tables initialized and verified", nil)
-		}
+		logJSON("INFO", cfg.ServiceName, "", "Database tables initialized and verified", nil)
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
