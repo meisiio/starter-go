@@ -931,14 +931,24 @@ func (s *Server) GetReconciliationJobHandler(w http.ResponseWriter, r *http.Requ
 
 // ListReconciliationJobsHandler serves GET /api/v1/reconciliation-runs and GET /api/v1/reconciliations/jobs
 // so callers (e.g. frontend after a 503/504 uncertain response) can inspect recent runs.
+// Newest first, keyset pagination on (started_at, id) with limit/cursor (GEN-09).
 func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `
+	limit, cursor, ok := parsePageParams(w, r, 20)
+	if !ok {
+		return
+	}
+	query := `
 		SELECT id::text, status, matched_count, discrepancy_count, total_amount,
 		       started_at, completed_at, from_time, to_time, error_message
-		FROM reconciliation_jobs
-		ORDER BY started_at DESC
-		LIMIT 20
-	`)
+		FROM reconciliation_jobs`
+	args := []any{limit + 1}
+	if cursor != nil {
+		query += ` WHERE (started_at, id) < ($2::timestamptz, $3::uuid)`
+		args = append(args, cursor.CreatedAt, cursor.ID)
+	}
+	query += ` ORDER BY started_at DESC, id DESC LIMIT $1`
+
+	rows, err := s.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
 		return
@@ -960,19 +970,18 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
 			return
 		}
+		job.CreatedAt = job.CreatedAt.UTC()
 		job.TotalAmountReconciled = Money{Amount: totalAmt, Currency: "IRR"}
+		job.FromTime = job.CreatedAt.Add(-24 * time.Hour)
 		if fromTime.Valid {
-			job.FromTime = fromTime.Time
-		} else {
-			job.FromTime = job.CreatedAt.Add(-24 * time.Hour)
+			job.FromTime = fromTime.Time.UTC()
 		}
+		job.ToTime = job.CreatedAt
 		if toTime.Valid {
-			job.ToTime = toTime.Time
-		} else {
-			job.ToTime = job.CreatedAt
+			job.ToTime = toTime.Time.UTC()
 		}
 		if completedAt.Valid {
-			t := completedAt.Time
+			t := completedAt.Time.UTC()
 			job.CompletedAt = &t
 		}
 		if errMsg.Valid && errMsg.String != "" {
@@ -981,9 +990,21 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 		}
 		jobs = append(jobs, job)
 	}
+	if err := rows.Err(); err != nil {
+		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		return
+	}
+
+	var next *string
+	if len(jobs) > limit {
+		jobs = jobs[:limit]
+		last := jobs[limit-1]
+		token := exceptionCursor{CreatedAt: last.CreatedAt, ID: last.ID}.encode()
+		next = &token
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": jobs})
+	_ = json.NewEncoder(w).Encode(map[string]any{"items": jobs, "next_cursor": next})
 }
 
 // GetTrialBalanceHandler queries S2 Ledger trial balance with timeout/retry and maps upstream

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -8,6 +9,15 @@ import (
 	"testing"
 	"time"
 )
+
+func casesServer(t *testing.T) (*Server, http.Handler) {
+	t.Helper()
+	srv := &Server{cfg: Config{ServiceName: "S6-RCN"}, db: lab5IsolatedDB(t)}
+	if err := srv.initDB(); err != nil {
+		t.Fatalf("initDB: %v", err)
+	}
+	return srv, srv.routes()
+}
 
 func call(h http.Handler, method, path, key, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -24,6 +34,38 @@ func wantStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 	if rec.Code != want {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, want, rec.Body.String())
 	}
+}
+
+func TestReconciliationJobsListIsPaginated(t *testing.T) {
+	srv, h := casesServer(t)
+	if _, err := srv.db.Exec(`INSERT INTO reconciliation_jobs (id, started_at)
+		VALUES ('33333333-3333-4333-8333-333333333333', now())`); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	path := "/api/v1/reconciliation-runs?limit=1"
+	for i := 0; i < 3 && path != ""; i++ {
+		rec := call(h, "GET", path, "", "")
+		wantStatus(t, rec, 200)
+		var page struct {
+			Items      []ReconciliationJob `json:"items"`
+			NextCursor *string             `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range page.Items {
+			seen[j.ID] = true
+		}
+		path = ""
+		if page.NextCursor != nil {
+			path = "/api/v1/reconciliation-runs?limit=1&cursor=" + *page.NextCursor
+		}
+	}
+	if len(seen) != 2 || path != "" {
+		t.Fatalf("seen=%v remaining=%q", seen, path)
+	}
+	wantStatus(t, call(h, "GET", "/api/v1/reconciliation-runs?limit=201", "", ""), 400)
 }
 
 func TestUnknownRouteAndMethodReturnProblemDetails(t *testing.T) {
