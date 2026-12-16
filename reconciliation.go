@@ -21,7 +21,43 @@ import (
 const (
 	canonicalReconciliationOp = "POST /api/v1/reconciliation-runs"
 	idempotencyRetention      = 24 * time.Hour
+
+	// maxReconciliationDays caps how many daily S5 reports a single run may request.
+	maxReconciliationDays = 31
 )
+
+// tehranBusinessDates returns every Asia/Tehran calendar date touched by the half-open
+// window [from, to). GEN-05: instants are UTC, but "day" calculations use Asia/Tehran.
+func tehranBusinessDates(from, to time.Time) []string {
+	loc, err := time.LoadLocation("Asia/Tehran")
+	if err != nil {
+		loc = time.FixedZone("Asia/Tehran", 3*3600+1800)
+	}
+	f, l := from.In(loc), to.Add(-time.Nanosecond).In(loc)
+	day := time.Date(f.Year(), f.Month(), f.Day(), 0, 0, 0, 0, time.UTC)
+	last := time.Date(l.Year(), l.Month(), l.Day(), 0, 0, 0, 0, time.UTC)
+	var dates []string
+	for !day.After(last) && len(dates) <= maxReconciliationDays {
+		dates = append(dates, day.Format("2006-01-02"))
+		day = day.AddDate(0, 0, 1)
+	}
+	return dates
+}
+
+// fetchSettlementReports merges the daily S5 reports of all given business dates.
+// If any day cannot be fetched the whole source is treated as unavailable, because
+// comparing against an incomplete report would raise false MISSING_IN_SETTLEMENT cases.
+func fetchSettlementReports(ctx context.Context, c *S5Client, dates []string) (*SettlementReportResponse, error) {
+	merged := &SettlementReportResponse{}
+	for _, date := range dates {
+		rep, err := c.FetchSettlementReport(ctx, date)
+		if err != nil {
+			return nil, err
+		}
+		merged.Transactions = append(merged.Transactions, rep.Transactions...)
+	}
+	return merged, nil
+}
 
 // CreateReconciliationRequest matches OpenAPI CreateReconciliationRequest.
 type CreateReconciliationRequest struct {
@@ -177,6 +213,10 @@ func deterministicUUID(raw string) string {
 
 // reconcileRecords compares S2 ledger entries, S3 transfers, and S5 daily settlement items
 // and produces matched counts plus deterministic discrepancy records.
+func outsideWindow(t, from, to time.Time) bool {
+	return !t.IsZero() && (t.Before(from) || t.After(to))
+}
+
 func reconcileRecords(
 	entries []JournalEntryDto,
 	s2OK bool,
@@ -502,6 +542,12 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 			"to_time must be strictly after from_time")
 		return
 	}
+	businessDates := tehranBusinessDates(fromTime, toTime)
+	if len(businessDates) > maxReconciliationDays {
+		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Window",
+			fmt.Sprintf("the window may span at most %d Asia/Tehran calendar days", maxReconciliationDays))
+		return
+	}
 
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	reqHash := canonicalRequestHash(rawBody)
@@ -533,7 +579,7 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Execute reconciliation against configured upstream clients (S2, S3, S5).
-	businessDate := fromTime.Format("2006-01-02")
+	businessDate := businessDates[0]
 	var outcome ReconciliationOutcome
 	hasUpstreams := s.s2Client != nil || s.s3Client != nil || s.s5Client != nil
 
@@ -604,7 +650,7 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 
 		if s.s5Client != nil {
 			configuredN++
-			settlement, s5Err = s.s5Client.FetchSettlementReport(ctx, businessDate)
+			settlement, s5Err = fetchSettlementReports(ctx, s.s5Client, businessDates)
 			if s5Err != nil {
 				s5OK = false
 				failedN++
@@ -623,6 +669,24 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 		if configuredN > 0 && failedN == configuredN {
 			writeUpstreamError(w, r, firstSrc, firstErr)
 			return
+		}
+
+		if settlement != nil && s2OK {
+			// Daily reports cover whole days; S2 was queried for the exact window. Drop S5 rows
+			// settled outside the window unless S2 returned their posting.
+			posted := make(map[string]bool, len(entries))
+			for _, e := range entries {
+				if e.ReferenceID != nil {
+					posted[*e.ReferenceID] = true
+				}
+			}
+			kept := settlement.Transactions[:0]
+			for _, t := range settlement.Transactions {
+				if posted[t.TransferID] || !outsideWindow(t.SettledAt, fromTime, toTime) {
+					kept = append(kept, t)
+				}
+			}
+			settlement.Transactions = kept
 		}
 
 		outcome = reconcileRecords(entries, s2OK, transfers, s3OK, settlement, s5OK)

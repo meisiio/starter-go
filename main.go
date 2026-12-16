@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // Asia/Tehran must resolve inside the scratch image (GEN-05)
 
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"

@@ -1,8 +1,33 @@
 package main
 
 import (
+	"reflect"
 	"testing"
+	"time"
 )
+
+func TestTehranBusinessDates(t *testing.T) {
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, c := range []struct {
+		from, to string
+		want     []string
+	}{
+		// a full Tehran day is 20:30Z -> 20:30Z
+		{"2026-12-15T20:30:00Z", "2026-12-16T20:30:00Z", []string{"2026-12-16"}},
+		{"2026-12-16T20:29:59Z", "2026-12-16T20:30:01Z", []string{"2026-12-16", "2026-12-17"}},
+		{"2026-12-16T00:00:00Z", "2026-12-17T00:00:00Z", []string{"2026-12-16", "2026-12-17"}},
+	} {
+		if got := tehranBusinessDates(at(c.from), at(c.to)); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s..%s = %v, want %v", c.from, c.to, got, c.want)
+		}
+	}
+}
 
 func TestReconcileDuplicatePosting(t *testing.T) {
 	ref := "11111111-1111-4111-8111-111111111111"
