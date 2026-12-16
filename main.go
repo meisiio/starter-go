@@ -1032,5 +1032,38 @@ func (srv *Server) routes() http.Handler {
 		w.Write([]byte(html))
 	})
 
-	return srv.correlationMiddleware(corsMiddleware(mux))
+	return srv.correlationMiddleware(corsMiddleware(problemFallback(mux)))
 }
+
+// problemFallback turns ServeMux's plain-text 404 and 405 replies into RFC 9457 responses (GEN-06).
+func problemFallback(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, pattern := mux.Handler(r)
+		if pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		probe := &headerProbe{header: http.Header{}}
+		h.ServeHTTP(probe, r)
+		switch probe.status {
+		case http.StatusNotFound:
+			writeProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found",
+				fmt.Sprintf("No route for %s", r.URL.Path))
+		case http.StatusMethodNotAllowed:
+			w.Header().Set("Allow", probe.header.Get("Allow"))
+			writeProblem(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed",
+				fmt.Sprintf("Method %s is not allowed for %s", r.Method, r.URL.Path))
+		default:
+			mux.ServeHTTP(w, r)
+		}
+	})
+}
+
+type headerProbe struct {
+	header http.Header
+	status int
+}
+
+func (p *headerProbe) Header() http.Header         { return p.header }
+func (p *headerProbe) Write(b []byte) (int, error) { return len(b), nil }
+func (p *headerProbe) WriteHeader(code int)        { p.status = code }

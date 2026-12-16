@@ -26,6 +26,24 @@ func wantStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 	}
 }
 
+func TestUnknownRouteAndMethodReturnProblemDetails(t *testing.T) {
+	h := (&Server{}).routes()
+	for _, c := range []struct {
+		method, path string
+		status       int
+		code         string
+	}{
+		{"GET", "/api/v1/nope", 404, "NOT_FOUND"},
+		{"DELETE", "/api/v1/exceptions", 405, "METHOD_NOT_ALLOWED"},
+	} {
+		rec := call(h, c.method, c.path, "", "")
+		wantStatus(t, rec, c.status)
+		if rec.Header().Get("Content-Type") != "application/problem+json" || !strings.Contains(rec.Body.String(), c.code) {
+			t.Errorf("%s %s: %s %s", c.method, c.path, rec.Header().Get("Content-Type"), rec.Body)
+		}
+	}
+}
+
 func TestDocsAreEmbedded(t *testing.T) {
 	t.Chdir(t.TempDir())
 	h := (&Server{}).routes()
