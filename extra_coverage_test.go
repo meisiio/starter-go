@@ -46,6 +46,9 @@ func TestAPICORSPreflightReturns204(t *testing.T) {
 
 func TestUnitLoadConfigReadsEveryEnvironmentVariable(t *testing.T) {
 	t.Setenv("SERVICE_NAME", "S6-TEST")
+	t.Setenv("APPROVAL_TTL_MINUTES", "45")
+	t.Setenv("APPROVALS_CONSUME_TOKEN", "consume-token")
+	t.Setenv("S2_REVERSE_TOKEN", "reverse-token")
 	t.Setenv("LISTEN_ADDR", "0.0.0.0:9999")
 	t.Setenv("DB_HOST", "db.example")
 	t.Setenv("DB_PORT", "5433")
@@ -79,6 +82,9 @@ func TestUnitLoadConfigReadsEveryEnvironmentVariable(t *testing.T) {
 		SettlementTimeoutMs:  900,
 		RabbitMQURL:          "amqp://guest:guest@rmq:5672/",
 		OutboxPollIntervalMs: 250,
+		ApprovalTTLMinutes:   45,
+		ApprovalsToken:       "consume-token",
+		S2ReverseToken:       "reverse-token",
 	}
 	if got := loadConfig(); got != want {
 		t.Errorf("loadConfig() = %+v, want %+v", got, want)

@@ -270,15 +270,18 @@ type CorrectionProposal struct {
 	DecisionNotes *string    `json:"decision_notes"`
 	CreatedAt     time.Time  `json:"created_at"`
 	DecidedAt     *time.Time `json:"decided_at"`
+	EntryID       *string    `json:"entry_id"`    // ledger entry to reverse (LEDGER_REVERSAL)
+	ApprovalID    *string    `json:"approval_id"` // set once a reversal proposal is approved
 }
 
 const proposalColumns = `id::text, exception_id::text, action_type, amount, currency, reason, status,
-	proposed_by, decided_by, decision_notes, created_at, decided_at`
+	proposed_by, decided_by, decision_notes, created_at, decided_at, entry_id::text,
+	(SELECT approval_id::text FROM reversal_approvals WHERE proposal_id = correction_proposals.id)`
 
 func scanProposal(row interface{ Scan(...any) error }) (CorrectionProposal, error) {
 	var p CorrectionProposal
 	err := row.Scan(&p.ID, &p.ExceptionID, &p.ActionType, &p.Amount.Amount, &p.Amount.Currency, &p.Reason, &p.Status,
-		&p.ProposedBy, &p.DecidedBy, &p.DecisionNotes, &p.CreatedAt, &p.DecidedAt)
+		&p.ProposedBy, &p.DecidedBy, &p.DecisionNotes, &p.CreatedAt, &p.DecidedAt, &p.EntryID, &p.ApprovalID)
 	p.Amount.Currency = strings.TrimSpace(p.Amount.Currency)
 	p.CreatedAt = p.CreatedAt.UTC()
 	if p.DecidedAt != nil {
@@ -290,10 +293,11 @@ func scanProposal(row interface{ Scan(...any) error }) (CorrectionProposal, erro
 
 // CreateProposalRequest is the body of POST /api/v1/exceptions/{id}/correction-proposals.
 type CreateProposalRequest struct {
-	ActionType       string `json:"action_type"`
-	Amount           *Money `json:"amount"`
-	Reason           string `json:"reason"`
-	OperatorUsername string `json:"operator_username"`
+	ActionType       string  `json:"action_type"`
+	Amount           *Money  `json:"amount"`
+	Reason           string  `json:"reason"`
+	OperatorUsername string  `json:"operator_username"`
+	EntryID          *string `json:"entry_id,omitempty"` // required for LEDGER_REVERSAL; defaults to the exception's entry
 }
 
 // CreateProposalHandler records a PENDING correction proposal; an OPEN case moves to UNDER_REVIEW.
@@ -316,6 +320,15 @@ func (s *Server) CreateProposalHandler(w http.ResponseWriter, r *http.Request) {
 	case strings.TrimSpace(req.Reason) == "":
 		invalid = "reason is required"
 	}
+	if req.EntryID != nil {
+		u, err := uuid.Parse(*req.EntryID)
+		if err != nil {
+			invalid = "entry_id must be a UUID"
+		} else {
+			v := u.String()
+			req.EntryID = &v
+		}
+	}
 	if invalid != "" {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Proposal", invalid)
 		return
@@ -327,12 +340,28 @@ func (s *Server) CreateProposalHandler(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return nil, err
 			}
+			entryID := req.EntryID
+			if req.ActionType == "LEDGER_REVERSAL" {
+				if entryID == nil {
+					var e sql.NullString
+					if err := tx.QueryRowContext(ctx, `SELECT entry_id::text FROM exceptions WHERE id = $1`, id).Scan(&e); err != nil {
+						return nil, err
+					}
+					if e.Valid {
+						entryID = &e.String
+					}
+				}
+				if entryID == nil {
+					return nil, &apiError{http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Proposal",
+						"entry_id is required for LEDGER_REVERSAL"}
+				}
+			}
 			p, err := scanProposal(tx.QueryRowContext(ctx, `
-				INSERT INTO correction_proposals (id, exception_id, action_type, amount, currency, reason, proposed_by)
-				VALUES ($1, $2, $3, $4, 'IRR', $5, $6)
+				INSERT INTO correction_proposals (id, exception_id, action_type, amount, currency, reason, proposed_by, entry_id)
+				VALUES ($1, $2, $3, $4, 'IRR', $5, $6, $7::uuid)
 				ON CONFLICT (exception_id) WHERE status = 'PENDING' DO NOTHING
 				RETURNING `+proposalColumns,
-				uuid.NewString(), id, req.ActionType, req.Amount.Amount, req.Reason, req.OperatorUsername))
+				uuid.NewString(), id, req.ActionType, req.Amount.Amount, req.Reason, req.OperatorUsername, entryID))
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, conflictError("Correction Proposal Pending",
 					fmt.Sprintf("Exception %s already has a correction proposal awaiting approval", id))
@@ -379,6 +408,10 @@ func (s *Server) decideProposal(w http.ResponseWriter, r *http.Request, verb, de
 	}
 	cid := correlationID(r)
 
+	if decision == "APPROVED" && !s.verifyReversalAgainstLedger(w, r, id) {
+		return
+	}
+
 	s.runIdempotent(w, r, "POST /api/v1/correction-proposals/"+id+"/"+verb, raw, http.StatusOK,
 		func(ctx context.Context, tx *sql.Tx) (any, error) {
 			var exceptionID string
@@ -415,8 +448,40 @@ func (s *Server) decideProposal(w http.ResponseWriter, r *http.Request, verb, de
 				return nil, err
 			}
 			if decision == "APPROVED" {
-				exc, err := updateExceptionTx(ctx, tx, exceptionID, "RESOLVED", &req.Notes, &req.OperatorUsername)
-				if err != nil {
+				var accountID, referenceID string
+				if err := tx.QueryRowContext(ctx, `SELECT account_id::text, reference_id::text FROM exceptions WHERE id = $1`,
+					exceptionID).Scan(&accountID, &referenceID); err != nil {
+					return nil, err
+				}
+				data := map[string]any{
+					"proposal_id":  p.ID,
+					"exception_id": exceptionID,
+					"account_id":   accountID,
+					"reference_id": referenceID,
+					"action_type":  p.ActionType,
+					"amount":       p.Amount,
+					"reason":       p.Reason,
+					"proposed_by":  p.ProposedBy,
+					"approved_by":  req.OperatorUsername,
+				}
+				if p.ActionType == "LEDGER_REVERSAL" {
+					// The case stays UNDER_REVIEW: S2 still has to consume the approval and post
+					// the reversal. An operator closes the case afterwards.
+					approvalID := uuid.NewString()
+					if _, err := tx.ExecContext(ctx, `
+						INSERT INTO reversal_approvals (approval_id, case_id, proposal_id, entry_id, amount, currency, approved_by, expires_at)
+						VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+					`, approvalID, exceptionID, p.ID, *p.EntryID, p.Amount.Amount, p.Amount.Currency,
+						req.OperatorUsername, time.Now().UTC().Add(s.approvalTTL())); err != nil {
+						return nil, err
+					}
+					data["approval_id"] = approvalID
+					data["entry_id"] = *p.EntryID
+					if p, err = scanProposal(tx.QueryRowContext(ctx,
+						`SELECT `+proposalColumns+` FROM correction_proposals WHERE id = $1`, id)); err != nil {
+						return nil, err
+					}
+				} else if _, err := updateExceptionTx(ctx, tx, exceptionID, "RESOLVED", &req.Notes, &req.OperatorUsername); err != nil {
 					return nil, err
 				}
 				env := EventEnvelope{
@@ -427,17 +492,7 @@ func (s *Server) decideProposal(w http.ResponseWriter, r *http.Request, verb, de
 					Producer:      ProducerReconciliation,
 					CorrelationID: cid,
 					AggregateID:   exceptionID,
-					Data: map[string]any{
-						"proposal_id":  p.ID,
-						"exception_id": exceptionID,
-						"account_id":   exc.AccountID,
-						"reference_id": exc.TransactionReference,
-						"action_type":  p.ActionType,
-						"amount":       p.Amount,
-						"reason":       p.Reason,
-						"proposed_by":  p.ProposedBy,
-						"approved_by":  req.OperatorUsername,
-					},
+					Data:          data,
 				}
 				if err := insertOutboxEventTx(ctx, tx, RoutingKeyCorrectionApproved, env); err != nil {
 					return nil, err

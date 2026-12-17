@@ -98,6 +98,11 @@ type Config struct {
 	SettlementTimeoutMs  int
 	RabbitMQURL          string
 	OutboxPollIntervalMs int
+
+	// Reversal approvals (CSTAR-31).
+	ApprovalTTLMinutes int    // validity of an issued approval
+	ApprovalsToken     string // Bearer token S2 uses to call /approvals/* (scope approvals.consume)
+	S2ReverseToken     string // Bearer token S6 uses to call the S2 reverse endpoint (scope ledger.reverse)
 }
 
 func envInt(key string, fallback int) int {
@@ -176,6 +181,9 @@ func loadConfig() Config {
 		SettlementTimeoutMs:  envInt("SETTLEMENT_TIMEOUT_MS", defaultUpstreamTimeoutMs),
 		RabbitMQURL:          os.Getenv("RABBITMQ_URL"),
 		OutboxPollIntervalMs: envInt("OUTBOX_POLL_INTERVAL_MS", 500),
+		ApprovalTTLMinutes:   envInt("APPROVAL_TTL_MINUTES", 30),
+		ApprovalsToken:       os.Getenv("APPROVALS_CONSUME_TOKEN"),
+		S2ReverseToken:       os.Getenv("S2_REVERSE_TOKEN"),
 	}
 }
 
@@ -509,6 +517,34 @@ func (s *Server) initDB() error {
 		ON correction_proposals (exception_id) WHERE status = 'PENDING';
 	CREATE INDEX IF NOT EXISTS correction_proposals_by_exception
 		ON correction_proposals (exception_id, created_at, id);
+
+	ALTER TABLE correction_proposals ADD COLUMN IF NOT EXISTS entry_id UUID;
+
+	-- Approval evidence for ledger reversals. Issued when a second operator approves a
+	-- LEDGER_REVERSAL proposal; S2 consumes it exactly once before posting the reversal.
+	CREATE TABLE IF NOT EXISTS reversal_approvals (
+		approval_id      UUID         PRIMARY KEY,
+		case_id          UUID         NOT NULL REFERENCES exceptions(id),
+		proposal_id      UUID         NOT NULL UNIQUE REFERENCES correction_proposals(id),
+		entry_id         UUID         NOT NULL,
+		amount           BIGINT       NOT NULL CHECK (amount >= 0),
+		currency         CHAR(3)      NOT NULL DEFAULT 'IRR',
+		status           VARCHAR(20)  NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('APPROVED', 'CONSUMED', 'REVOKED')),
+		approved_by      VARCHAR(100) NOT NULL,
+		approved_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+		expires_at       TIMESTAMPTZ  NOT NULL,
+		revoked_by       VARCHAR(100),
+		revoked_at       TIMESTAMPTZ,
+		consume_key      TEXT,
+		consume_hash     TEXT,
+		consume_response JSONB,
+		consumed_at      TIMESTAMPTZ
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS reversal_approvals_consume_key
+		ON reversal_approvals (consume_key) WHERE consume_key IS NOT NULL;
+	-- An S2 entry can be reversed through S6 only once.
+	CREATE UNIQUE INDEX IF NOT EXISTS reversal_approvals_one_consumed_per_entry
+		ON reversal_approvals (entry_id) WHERE status = 'CONSUMED';
 
 	CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 	CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
@@ -893,8 +929,9 @@ func main() {
 	defer db.Close()
 
 	s2Client := NewS2Client(S2ClientConfig{
-		BaseURL: cfg.S2BaseURL,
-		Timeout: time.Duration(cfg.LedgerTimeoutMs) * time.Millisecond,
+		BaseURL:      cfg.S2BaseURL,
+		Timeout:      time.Duration(cfg.LedgerTimeoutMs) * time.Millisecond,
+		ReverseToken: cfg.S2ReverseToken,
 	})
 	s3Client := NewS3Client(S3ClientConfig{
 		BaseURL: cfg.S3BaseURL,
@@ -1004,7 +1041,13 @@ func (srv *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/approve", srv.ApproveProposalHandler)
 	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/reject", srv.RejectProposalHandler)
 
-	// 8. OpenAPI & Swagger files
+	// 8. Reversal approvals: S2 calls GET and consume with the service token (CSTAR-31)
+	mux.HandleFunc("GET /api/v1/approvals/{id}", srv.GetApprovalHandler)
+	mux.HandleFunc("POST /api/v1/approvals/{id}/consume", srv.ConsumeApprovalHandler)
+	mux.HandleFunc("POST /api/v1/approvals/{id}/revoke", srv.RevokeApprovalHandler)
+	mux.HandleFunc("POST /api/v1/approvals/{id}/execute", srv.ExecuteApprovalHandler)
+
+	// 9. OpenAPI & Swagger files
 	mux.HandleFunc("GET /docs/openapi.yaml", serveDoc("openapi/reconciliation.yaml", "text/yaml; charset=utf-8"))
 	mux.HandleFunc("GET /docs/swagger.yaml", serveDoc("docs/swagger.yaml", "text/yaml; charset=utf-8"))
 	mux.HandleFunc("GET /docs/swagger.json", serveDoc("docs/swagger.json", "application/json; charset=utf-8"))
