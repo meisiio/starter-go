@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,8 @@ type S2ClientConfig struct {
 	BaseURL string
 	Timeout time.Duration
 	Retry   RetryPolicy
+	// ReverseToken is the Bearer token (scope ledger.reverse) for the S2 reverse endpoint.
+	ReverseToken string
 }
 
 // LoadS2Config loads S2 client settings from environment variables.
@@ -45,6 +48,7 @@ type S2Client struct {
 	baseURL    string
 	httpClient *http.Client
 	retry      RetryPolicy
+	token      string
 }
 
 // NewS2Client initializes a new S2Client with connection pooling, per-attempt timeout, and retry policy.
@@ -57,6 +61,7 @@ func NewS2Client(cfg S2ClientConfig) *S2Client {
 		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
 		httpClient: newPooledHTTPClient(timeout),
 		retry:      normalizeRetryPolicy(cfg.Retry),
+		token:      cfg.ReverseToken,
 	}
 }
 
@@ -248,4 +253,64 @@ func (c *S2Client) FetchTrialBalance(ctx context.Context) (*TrialBalanceResponse
 	}
 
 	return &tb, nil
+}
+
+// FetchJournalEntry reads one ledger entry.
+// Target: GET /api/v1/journal-entries/{id}
+func (c *S2Client) FetchJournalEntry(ctx context.Context, id string) (*JournalEntryDto, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/journal-entries/%s", c.baseURL, url.PathEscape(id))
+	_, body, err := resilientDo(ctx, c.httpClient, "S2-LDG", c.retry, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var e JournalEntryDto
+	if err := json.Unmarshal(body, &e); err != nil {
+		return nil, fmt.Errorf("unmarshal journal entry: %w", err)
+	}
+	return &e, nil
+}
+
+// DebitTotal is the sum of the DEBIT lines of an entry. For a balanced entry it equals the
+// sum of the CREDIT lines, and it is the amount a full reversal is approved for (CSTAR-31).
+func (e JournalEntryDto) DebitTotal() int64 {
+	var sum int64
+	for _, l := range e.Lines {
+		if l.Direction == "DEBIT" {
+			sum += l.Amount
+		}
+	}
+	return sum
+}
+
+// ReverseRequest is the body S6 sends to S2 to reverse an entry after human approval.
+type ReverseRequest struct {
+	Reason     string `json:"reason"`
+	CaseID     string `json:"case_id"`
+	ApprovalID string `json:"approval_id"`
+}
+
+// ReverseEntry asks S2 to reverse a ledger entry. The Idempotency-Key is the one identifier
+// of the operation in both services (S2 reuses it when it consumes the approval in S6), so
+// retrying after a timeout is safe. Returns S2's status code and body.
+// Target: POST /api/v1/journal-entries/{id}/reverse
+func (c *S2Client) ReverseEntry(ctx context.Context, idempotencyKey, entryID string, body ReverseRequest) (int, []byte, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/journal-entries/%s/reverse", c.baseURL, url.PathEscape(entryID))
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, err
+	}
+	return resilientDo(ctx, c.httpClient, "S2-LDG", c.retry, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		return req, nil
+	})
 }
