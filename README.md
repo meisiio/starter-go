@@ -53,6 +53,10 @@ If a source is unavailable the run is stored as `PARTIAL`.
 | `GET /api/v1/correction-proposals/{id}` | One proposal |
 | `POST /api/v1/correction-proposals/{id}/approve` | Approve (must be a different operator), resolves the case |
 | `POST /api/v1/correction-proposals/{id}/reject` | Reject, the case stays `UNDER_REVIEW` |
+| `GET /api/v1/approvals/{id}` | Read a reversal approval (S2, service token) |
+| `POST /api/v1/approvals/{id}/consume` | Consume it exactly once (S2, service token, `Idempotency-Key`) |
+| `POST /api/v1/approvals/{id}/revoke` | Revoke an unconsumed approval |
+| `POST /api/v1/approvals/{id}/execute` | Ask S2 to post the reversal (`Idempotency-Key`) |
 | `GET /api/v1/accounts/{id}/exceptions` | Cases of one account (consumed by S1) |
 | `GET /api/v1/ledger/trial-balance` | Trial balance check against S2 |
 | `GET /health`, `GET /ready` | Liveness, readiness |
@@ -70,6 +74,35 @@ OPEN ---review / propose---> UNDER_REVIEW ---approve (2nd operator)---> RESOLVED
 
 An approved correction is published as `reconciliation.CorrectionApproved`
 (see [`docs/events/reconciliation.md`](docs/events/reconciliation.md)). S6 never posts to the ledger itself.
+
+## Reversal approvals (CSTAR-31)
+
+S6 owns the human approval for reversing a ledger entry. S2 must not post a reversal without it.
+
+1. An operator proposes `LEDGER_REVERSAL` for an entry; a second operator approves.
+   S6 first reads the entry from S2: the amount must equal the **sum of its DEBIT lines** (full
+   reversal only). If it differs, the entry is missing or S2 is unreachable, no approval is issued.
+2. The approval (`approval_id`, valid `APPROVAL_TTL_MINUTES`, default 30) is bound to one `case_id`,
+   `entry_id`, amount and currency. The case stays `UNDER_REVIEW`.
+3. `POST /approvals/{id}/execute` asks S2 to reverse, sending the `Idempotency-Key`, `case_id` and
+   `approval_id`. The `reason` is the proposer's reason; the approver's notes stay in S6.
+4. S2 calls `POST /approvals/{id}/consume` inside its transaction, right before commit, with the
+   **same `Idempotency-Key`** and body `{case_id, entry_id, amount{amount,currency}}`. The answer
+   contains `approved_by` and `approved_at` for S2's audit.
+
+| Situation | Result |
+| --- | --- |
+| Unknown approval / bad token | `404` / `401` |
+| case, entry, amount or currency differ | `403 FORBIDDEN` |
+| Revoked, expired, or consumed by another key | `409` |
+| Same key, other body | `409 IDEMPOTENCY_KEY_REUSED` |
+| Same key, same body (also if the first answer was lost) | `200`, the first answer again |
+| S6 unreachable or timeout | S2 treats the result as unknown, does not commit and repeats with the same key |
+
+A successful consume is never undone and there is no `release` in this version. If S2 consumed but
+never committed and cannot retry, the approval stays `CONSUMED` and needs manual follow-up.
+An S2 entry can be consumed through S6 only once. Service authentication is a static Bearer token
+(`APPROVALS_CONSUME_TOKEN` for S2 to S6, `S2_REVERSE_TOKEN` for S6 to S2); an empty token rejects all calls.
 
 ## Test
 
