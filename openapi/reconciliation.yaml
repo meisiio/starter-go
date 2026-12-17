@@ -641,6 +641,238 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
 
+  /api/v1/approvals/{id}:
+    get:
+      summary: Read a reversal approval (S2)
+      description: >
+        Read-only view for the first check and for display. The authoritative check is consume.
+        `status` is APPROVED, CONSUMED, REVOKED or EXPIRED.
+      operationId: getApproval
+      tags:
+        - Reversal approvals
+      security:
+        - serviceToken: [approvals.consume]
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - name: id
+          in: path
+          required: true
+          description: Approval UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The approval
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          description: Invalid UUID
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Missing or invalid service token
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Approval not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/approvals/{id}/consume:
+    post:
+      summary: Consume a reversal approval exactly once (S2)
+      description: >
+        Called by S2 inside its reversal transaction, right before commit. The Idempotency-Key is the
+        Idempotency-Key of the reverse request (one operation, one key in both services).
+        Repeating the call with the same key and body returns the first answer, also if it was lost.
+        A successful consume is never undone; there is no release.
+      operationId: consumeApproval
+      tags:
+        - Reversal approvals
+      security:
+        - serviceToken: [approvals.consume]
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          description: Approval UUID
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsumeApprovalRequest'
+      responses:
+        '200':
+          description: Consumed (or replay of the first successful answer)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsumeApprovalResponse'
+        '400':
+          description: Invalid body or missing Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Missing or invalid service token
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: case_id, entry_id, amount or currency do not match the approval (FORBIDDEN)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Approval not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Revoked, expired, already consumed by another operation, or IDEMPOTENCY_KEY_REUSED
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          description: S6 unavailable. S2 must not post the reversal (fail closed)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/approvals/{id}/revoke:
+    post:
+      summary: Revoke an approval that has not been consumed
+      operationId: revokeApproval
+      tags:
+        - Reversal approvals
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: id
+          in: path
+          required: true
+          description: Approval UUID
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeApprovalRequest'
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Approval not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Already consumed or revoked
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/approvals/{id}/execute:
+    post:
+      summary: Ask S2 to post the reversal for an approval
+      description: >
+        Sends the reverse request to S2 with this Idempotency-Key and the approval references. S2 consumes
+        the approval itself. After a timeout, repeat the call with the same key.
+      operationId: executeApproval
+      tags:
+        - Reversal approvals
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          description: Approval UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '201':
+          description: S2 answer (status and body are passed through)
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Missing Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Approval not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Revoked or expired
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          description: S2 unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '504':
+          description: S2 timed out; the result is unknown, repeat with the same key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
   /api/v1/reconciliations/jobs:
     get:
       summary: List recent reconciliation jobs
@@ -758,6 +990,11 @@ paths:
                 $ref: '#/components/schemas/ProblemDetails'
 
 components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+      description: Static service token from the environment; scope approvals.consume for S2
   parameters:
     XCorrelationID:
       name: X-Correlation-ID
@@ -852,6 +1089,10 @@ components:
         operator_username:
           type: string
           maxLength: 100
+        entry_id:
+          type: string
+          format: uuid
+          description: Ledger entry to reverse. Required for LEDGER_REVERSAL; defaults to the exception's entry.
 
     DecideCorrectionProposalRequest:
       type: object
@@ -867,6 +1108,15 @@ components:
       type: object
       required: [id, exception_id, action_type, amount, reason, status, proposed_by, created_at]
       properties:
+        entry_id:
+          type: string
+          format: uuid
+          nullable: true
+        approval_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Set once a LEDGER_REVERSAL proposal is approved
         id:
           type: string
           format: uuid
@@ -910,6 +1160,83 @@ components:
         next_cursor:
           type: string
           nullable: true
+
+    Approval:
+      type: object
+      required: [approval_id, case_id, status, entry_id, amount, approved_by, approved_at, expires_at]
+      properties:
+        approval_id:
+          type: string
+          format: uuid
+        case_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [APPROVED, CONSUMED, REVOKED, EXPIRED]
+        entry_id:
+          type: string
+          format: uuid
+        amount:
+          $ref: '#/components/schemas/Money'
+        approved_by:
+          type: string
+        approved_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        consumed_at:
+          type: string
+          format: date-time
+
+    ConsumeApprovalRequest:
+      type: object
+      required: [case_id, entry_id, amount]
+      properties:
+        case_id:
+          type: string
+          format: uuid
+        entry_id:
+          type: string
+          format: uuid
+        amount:
+          $ref: '#/components/schemas/Money'
+
+    ConsumeApprovalResponse:
+      type: object
+      required: [approval_id, case_id, entry_id, amount, status, approved_by, approved_at]
+      properties:
+        approval_id:
+          type: string
+          format: uuid
+        case_id:
+          type: string
+          format: uuid
+        entry_id:
+          type: string
+          format: uuid
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          type: string
+          enum: [CONSUMED]
+        approved_by:
+          type: string
+        approved_at:
+          type: string
+          format: date-time
+
+    RevokeApprovalRequest:
+      type: object
+      required: [operator_username, notes]
+      properties:
+        operator_username:
+          type: string
+          maxLength: 100
+        notes:
+          type: string
 
     HealthResponse:
       type: object

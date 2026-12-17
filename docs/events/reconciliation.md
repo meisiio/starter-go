@@ -58,7 +58,9 @@
 ## `reconciliation.CorrectionApproved` (v1)
 
 Published through the same transactional outbox and `labbank.events` topic exchange, in the same
-transaction that marks a correction proposal `APPROVED` and its exception `RESOLVED`.
+transaction that marks a correction proposal `APPROVED`. For `LEDGER_ADJUSTMENT` and
+`SETTLEMENT_FOLLOW_UP` the exception becomes `RESOLVED` in the same transaction. For `LEDGER_REVERSAL`
+it stays `UNDER_REVIEW` until S2 has consumed the approval (see the README, "Reversal approvals").
 
 S6 does not move money. This event tells the owner of the data (normally S2-LDG) that a second
 operator approved the correction; posting the reversal or adjustment is up to the consumer.
@@ -77,3 +79,5 @@ Envelope: same as `ExceptionOpened`, with `event_type = "CorrectionApproved"` an
 | `reason` | string | Reason given by the proposer |
 | `proposed_by` | string | Operator who proposed it |
 | `approved_by` | string | Operator who approved it |
+| `approval_id` | UUID | Only for `LEDGER_REVERSAL`: the approval S2 has to consume |
+| `entry_id` | UUID | Only for `LEDGER_REVERSAL`: the ledger entry to reverse |
