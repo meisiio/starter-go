@@ -389,7 +389,7 @@ func TestExecuteCallsS2WithKeyTokenAndApprovalReferences(t *testing.T) {
 	var sent ReverseRequest
 	_ = json.Unmarshal([]byte(body), &sent)
 	if key != "op-1" || auth != "Bearer reverse-token" || sent.CaseID != caseID || sent.ApprovalID != id || sent.Reason != "duplicate posting" ||
-		sent.EntryID != reversalEntry || sent.Amount != reversalAmt || sent.Currency != "IRR" {
+		sent.EntryID != reversalEntry || sent.Amount.Amount != reversalAmt || sent.Amount.Currency != "IRR" {
 		t.Fatalf("S2 received key=%q auth=%q body=%s", key, auth, body)
 	}
 
