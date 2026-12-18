@@ -1193,7 +1193,7 @@ components:
 
     ConsumeApprovalRequest:
       type: object
-      required: [case_id, entry_id, amount]
+      required: [case_id, entry_id, amount, currency]
       properties:
         case_id:
           type: string
@@ -1202,11 +1202,15 @@ components:
           type: string
           format: uuid
         amount:
-          $ref: '#/components/schemas/Money'
+          type: integer
+          format: int64
+        currency:
+          type: string
+          example: IRR
 
     ConsumeApprovalResponse:
       type: object
-      required: [approval_id, case_id, entry_id, amount, status, approved_by, approved_at]
+      required: [approval_id, case_id, entry_id, amount, currency, status, approved_by, approved_at]
       properties:
         approval_id:
           type: string
@@ -1218,7 +1222,10 @@ components:
           type: string
           format: uuid
         amount:
-          $ref: '#/components/schemas/Money'
+          type: integer
+          format: int64
+        currency:
+          type: string
         status:
           type: string
           enum: [CONSUMED]

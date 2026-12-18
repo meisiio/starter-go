@@ -84,10 +84,10 @@ S6 owns the human approval for reversing a ledger entry. S2 must not post a reve
    reversal only). If it differs, the entry is missing or S2 is unreachable, no approval is issued.
 2. The approval (`approval_id`, valid `APPROVAL_TTL_MINUTES`, default 30) is bound to one `case_id`,
    `entry_id`, amount and currency. The case stays `UNDER_REVIEW`.
-3. `POST /approvals/{id}/execute` asks S2 to reverse, sending the `Idempotency-Key`, `case_id` and
-   `approval_id`. The `reason` is the proposer's reason; the approver's notes stay in S6.
+3. `POST /approvals/{id}/execute` asks S2 to reverse, sending the `Idempotency-Key`, `reason`, `case_id`,
+   `approval_id`, `entry_id`, `amount` and `currency` (flat). The `reason` is the proposer's reason; the approver's notes stay in S6.
 4. S2 calls `POST /approvals/{id}/consume` inside its transaction, right before commit, with the
-   **same `Idempotency-Key`** and body `{case_id, entry_id, amount{amount,currency}}`. The answer
+   **same `Idempotency-Key`** and flat body `{case_id, entry_id, amount, currency}`. The answer
    contains `approved_by` and `approved_at` for S2's audit.
 
 | Situation | Result |

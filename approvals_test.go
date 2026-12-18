@@ -118,7 +118,7 @@ func issueApproval(t *testing.T, h http.Handler) (approvalID string, exceptionID
 }
 
 func consumeBody(caseID, entry string, amount int64) string {
-	b, _ := json.Marshal(map[string]any{"case_id": caseID, "entry_id": entry, "amount": map[string]any{"amount": amount, "currency": "IRR"}})
+	b, _ := json.Marshal(map[string]any{"case_id": caseID, "entry_id": entry, "amount": amount, "currency": "IRR"})
 	return string(b)
 }
 
@@ -196,7 +196,7 @@ func TestConsumeApprovalSuccessAndReplay(t *testing.T) {
 	var resp ConsumeApprovalResponse
 	_ = json.Unmarshal(first.Body.Bytes(), &resp)
 	if resp.Status != "CONSUMED" || resp.ApprovedBy != "sara" || resp.ApprovedAt.IsZero() || resp.ApprovalID != id ||
-		resp.CaseID != caseID || resp.EntryID != reversalEntry || resp.Amount.Amount != reversalAmt {
+		resp.CaseID != caseID || resp.EntryID != reversalEntry || resp.Amount != reversalAmt || resp.Currency != "IRR" {
 		t.Fatalf("unexpected consume response: %s", first.Body)
 	}
 
@@ -388,7 +388,8 @@ func TestExecuteCallsS2WithKeyTokenAndApprovalReferences(t *testing.T) {
 	s2.lastRev.Unlock()
 	var sent ReverseRequest
 	_ = json.Unmarshal([]byte(body), &sent)
-	if key != "op-1" || auth != "Bearer reverse-token" || sent.CaseID != caseID || sent.ApprovalID != id || sent.Reason != "duplicate posting" {
+	if key != "op-1" || auth != "Bearer reverse-token" || sent.CaseID != caseID || sent.ApprovalID != id || sent.Reason != "duplicate posting" ||
+		sent.EntryID != reversalEntry || sent.Amount != reversalAmt || sent.Currency != "IRR" {
 		t.Fatalf("S2 received key=%q auth=%q body=%s", key, auth, body)
 	}
 
