@@ -355,7 +355,7 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 	// CONSUMED is allowed on purpose: the first attempt may have been consumed with its answer lost.
 	status, body, err := s.s2Client.ReverseEntry(r.Context(), key, a.EntryID,
 		ReverseRequest{Reason: reason, CaseID: a.CaseID, ApprovalID: a.ApprovalID,
-			EntryID: a.EntryID, Amount: a.Amount.Amount, Currency: a.Amount.Currency})
+			EntryID: a.EntryID, Amount: a.Amount})
 	if err != nil {
 		var pe *S2ProblemError
 		if errors.As(err, &pe) {
