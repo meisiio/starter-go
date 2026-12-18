@@ -164,9 +164,10 @@ func (s *Server) GetApprovalHandler(w http.ResponseWriter, r *http.Request) {
 
 // ConsumeApprovalRequest is the body of POST /api/v1/approvals/{id}/consume.
 type ConsumeApprovalRequest struct {
-	CaseID  string `json:"case_id"`
-	EntryID string `json:"entry_id"`
-	Amount  *Money `json:"amount"`
+	CaseID   string `json:"case_id"`
+	EntryID  string `json:"entry_id"`
+	Amount   *int64 `json:"amount"` // flat, as agreed with S2 (contract 3.0.0)
+	Currency string `json:"currency"`
 }
 
 // ConsumeApprovalResponse is returned on success (and on every replay).
@@ -174,7 +175,8 @@ type ConsumeApprovalResponse struct {
 	ApprovalID string    `json:"approval_id"`
 	CaseID     string    `json:"case_id"`
 	EntryID    string    `json:"entry_id"`
-	Amount     Money     `json:"amount"`
+	Amount     int64     `json:"amount"`
+	Currency   string    `json:"currency"`
 	Status     string    `json:"status"` // CONSUMED
 	ApprovedBy string    `json:"approved_by"`
 	ApprovedAt time.Time `json:"approved_at"`
@@ -204,9 +206,9 @@ func (s *Server) ConsumeApprovalHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	caseID, err1 := uuid.Parse(req.CaseID)
 	entryID, err2 := uuid.Parse(req.EntryID)
-	if err1 != nil || err2 != nil || req.Amount == nil || req.Amount.Amount < 0 || req.Amount.Currency == "" {
+	if err1 != nil || err2 != nil || req.Amount == nil || *req.Amount < 0 || req.Currency == "" {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Body",
-			`case_id and entry_id must be UUIDs and amount must be {"amount": <integer>, "currency": "IRR"}`)
+			`case_id and entry_id must be UUIDs, amount an integer and currency a code such as "IRR"`)
 		return
 	}
 	hash := canonicalRequestHash(raw)
@@ -242,7 +244,7 @@ func (s *Server) ConsumeApprovalHandler(w http.ResponseWriter, r *http.Request) 
 			}
 
 			if caseID.String() != a.CaseID || entryID.String() != a.EntryID ||
-				req.Amount.Amount != a.Amount.Amount || req.Amount.Currency != a.Amount.Currency {
+				*req.Amount != a.Amount.Amount || req.Currency != a.Amount.Currency {
 				return nil, &apiError{http.StatusForbidden, "FORBIDDEN", "Approval Mismatch",
 					"case_id, entry_id, amount and currency must match the approval"}
 			}
@@ -254,7 +256,7 @@ func (s *Server) ConsumeApprovalHandler(w http.ResponseWriter, r *http.Request) 
 			}
 
 			resp, err := json.Marshal(ConsumeApprovalResponse{
-				ApprovalID: a.ApprovalID, CaseID: a.CaseID, EntryID: a.EntryID, Amount: a.Amount,
+				ApprovalID: a.ApprovalID, CaseID: a.CaseID, EntryID: a.EntryID, Amount: a.Amount.Amount, Currency: a.Amount.Currency,
 				Status: "CONSUMED", ApprovedBy: a.ApprovedBy, ApprovedAt: a.ApprovedAt,
 			})
 			if err != nil {
@@ -352,7 +354,8 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	// CONSUMED is allowed on purpose: the first attempt may have been consumed with its answer lost.
 	status, body, err := s.s2Client.ReverseEntry(r.Context(), key, a.EntryID,
-		ReverseRequest{Reason: reason, CaseID: a.CaseID, ApprovalID: a.ApprovalID})
+		ReverseRequest{Reason: reason, CaseID: a.CaseID, ApprovalID: a.ApprovalID,
+			EntryID: a.EntryID, Amount: a.Amount.Amount, Currency: a.Amount.Currency})
 	if err != nil {
 		var pe *S2ProblemError
 		if errors.As(err, &pe) {

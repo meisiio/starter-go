@@ -289,6 +289,9 @@ type ReverseRequest struct {
 	Reason     string `json:"reason"`
 	CaseID     string `json:"case_id"`
 	ApprovalID string `json:"approval_id"`
+	EntryID    string `json:"entry_id"` // must match the path
+	Amount     int64  `json:"amount"`   // full debit total of the original entry
+	Currency   string `json:"currency"`
 }
 
 // ReverseEntry asks S2 to reverse a ledger entry. The Idempotency-Key is the one identifier
