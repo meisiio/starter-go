@@ -52,3 +52,28 @@
   }
 }
 ```
+
+---
+
+## `reconciliation.CorrectionApproved` (v1)
+
+Published through the same transactional outbox and `labbank.events` topic exchange, in the same
+transaction that marks a correction proposal `APPROVED` and its exception `RESOLVED`.
+
+S6 does not move money. This event tells the owner of the data (normally S2-LDG) that a second
+operator approved the correction; posting the reversal or adjustment is up to the consumer.
+
+Envelope: same as `ExceptionOpened`, with `event_type = "CorrectionApproved"` and
+`aggregate_id = exception_id`. `data`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `proposal_id` | UUID | Approved proposal |
+| `exception_id` | UUID | Resolved exception |
+| `account_id` | UUID | Affected account |
+| `reference_id` | UUID | Reference of the reconciled transfer |
+| `action_type` | string | `LEDGER_ADJUSTMENT`, `LEDGER_REVERSAL` or `SETTLEMENT_FOLLOW_UP` |
+| `amount` | Money | `{"amount": 500000, "currency": "IRR"}` |
+| `reason` | string | Reason given by the proposer |
+| `proposed_by` | string | Operator who proposed it |
+| `approved_by` | string | Operator who approved it |

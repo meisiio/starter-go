@@ -67,6 +67,8 @@ paths:
         - Reconciliation
       parameters:
         - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
           description: Recent reconciliation runs
@@ -186,38 +188,15 @@ paths:
             type: string
             format: uuid
             example: "0192a7d1-0001-7000-8000-00000000a001"
-        - name: status
-          in: query
-          required: false
-          description: Optional filter by exception status
-          schema:
-            type: string
-            enum: [OPEN, UNDER_REVIEW, RESOLVED, DISMISSED]
-            example: "OPEN"
-        - name: limit
-          in: query
-          required: false
-          description: Maximum number of records to return (maximum 200)
-          schema:
-            type: integer
-            default: 20
-            maximum: 200
-            minimum: 1
-            example: 20
-        - name: cursor
-          in: query
-          required: false
-          description: Opaque pagination cursor (GEN-09)
-          schema:
-            type: string
-            example: "eyJjcmVhdGVkX2F0IjoiMjAyNi0xMC0yNFQxMjoyMDowMFoiLCJpZCI6IjAxOTJhN2U0LTZiMWQtN2MzZS05YTQxLTJmNWQ4ZTBiN2MxMSJ9"
       responses:
         '200':
-          description: List of exceptions recorded for the account
+          description: List of exceptions recorded for the account, newest first (plain array)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExceptionListResponse'
+                type: array
+                items:
+                  $ref: '#/components/schemas/AccountExceptionItem'
         '400':
           description: Invalid account UUID format or invalid query parameter
           content:
@@ -394,6 +373,274 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
 
+  /api/v1/exceptions/{id}/review:
+    post:
+      summary: Move an OPEN exception to UNDER_REVIEW
+      operationId: startExceptionReview
+      tags:
+        - Case management
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: id
+          in: path
+          required: true
+          description: Exception UUID
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartReviewRequest'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscrepancyException'
+        '400':
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Conflicting state, or reused Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/exceptions/{id}/correction-proposals:
+    get:
+      summary: List correction proposals of an exception
+      operationId: listCorrectionProposals
+      tags:
+        - Case management
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: id
+          in: path
+          required: true
+          description: Exception UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Proposals, oldest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionProposalListResponse'
+        '400':
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Exception not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+    post:
+      summary: Propose a correction for an exception
+      operationId: createCorrectionProposal
+      tags:
+        - Case management
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: id
+          in: path
+          required: true
+          description: Exception UUID
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCorrectionProposalRequest'
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionProposal'
+        '400':
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Conflicting state, or reused Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/correction-proposals/{id}:
+    get:
+      summary: Get a correction proposal
+      operationId: getCorrectionProposal
+      tags:
+        - Case management
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - name: id
+          in: path
+          required: true
+          description: Proposal UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The proposal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionProposal'
+        '400':
+          description: Invalid UUID
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Proposal not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/correction-proposals/{id}/approve:
+    post:
+      summary: Approve a proposal (by an operator other than its author) and resolve the exception
+      operationId: approveCorrectionProposal
+      tags:
+        - Case management
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: id
+          in: path
+          required: true
+          description: Proposal UUID
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecideCorrectionProposalRequest'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionProposal'
+        '400':
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Self approval is not allowed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Conflicting state, or reused Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /api/v1/correction-proposals/{id}/reject:
+    post:
+      summary: Reject a proposal; the exception stays UNDER_REVIEW
+      operationId: rejectCorrectionProposal
+      tags:
+        - Case management
+      parameters:
+        - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: id
+          in: path
+          required: true
+          description: Proposal UUID
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecideCorrectionProposalRequest'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionProposal'
+        '400':
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Conflicting state, or reused Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
   /api/v1/reconciliations/jobs:
     get:
       summary: List recent reconciliation jobs
@@ -403,6 +650,8 @@ paths:
         - Reconciliation
       parameters:
         - $ref: '#/components/parameters/XCorrelationID'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
           description: Recent reconciliation jobs
@@ -528,7 +777,140 @@ components:
         type: string
         example: "7e4b2d1c-8a90-4e12-b5f6-3a7c9d0e1f2a"
 
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size (GEN-09)
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque next_cursor of the previous page (GEN-09)
+      schema:
+        type: string
+
   schemas:
+    AccountExceptionItem:
+      type: object
+      required: [id, reference_id, discrepancy_type, expected_amount, actual_amount, difference, currency, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        reference_id:
+          type: string
+          format: uuid
+        discrepancy_type:
+          type: string
+          enum: [AMOUNT_MISMATCH, MISSING_IN_LEDGER, MISSING_IN_SETTLEMENT, STATUS_CONFLICT, DUPLICATE_ENTRY]
+        expected_amount:
+          type: integer
+          format: int64
+        actual_amount:
+          type: integer
+          format: int64
+        difference:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        status:
+          type: string
+          enum: [OPEN, UNDER_REVIEW, RESOLVED, DISMISSED]
+        created_at:
+          type: string
+          format: date-time
+
+    StartReviewRequest:
+      type: object
+      required: [operator_username]
+      properties:
+        operator_username:
+          type: string
+          maxLength: 100
+        version:
+          type: integer
+          minimum: 1
+
+    CreateCorrectionProposalRequest:
+      type: object
+      required: [action_type, amount, reason, operator_username]
+      properties:
+        action_type:
+          type: string
+          enum: [LEDGER_ADJUSTMENT, LEDGER_REVERSAL, SETTLEMENT_FOLLOW_UP]
+        amount:
+          $ref: '#/components/schemas/Money'
+        reason:
+          type: string
+        operator_username:
+          type: string
+          maxLength: 100
+
+    DecideCorrectionProposalRequest:
+      type: object
+      required: [operator_username, notes]
+      properties:
+        operator_username:
+          type: string
+          maxLength: 100
+        notes:
+          type: string
+
+    CorrectionProposal:
+      type: object
+      required: [id, exception_id, action_type, amount, reason, status, proposed_by, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        exception_id:
+          type: string
+          format: uuid
+        action_type:
+          type: string
+          enum: [LEDGER_ADJUSTMENT, LEDGER_REVERSAL, SETTLEMENT_FOLLOW_UP]
+        amount:
+          $ref: '#/components/schemas/Money'
+        reason:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, APPROVED, REJECTED]
+        proposed_by:
+          type: string
+        decided_by:
+          type: string
+          nullable: true
+        decision_notes:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    CorrectionProposalListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CorrectionProposal'
+        next_cursor:
+          type: string
+          nullable: true
+
     HealthResponse:
       type: object
       required:
@@ -653,6 +1035,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ReconciliationJob'
+        next_cursor:
+          type: string
+          nullable: true
 
     DiscrepancyException:
       type: object

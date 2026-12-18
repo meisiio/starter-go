@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"embed"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -12,10 +13,28 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // Asia/Tehran must resolve inside the scratch image (GEN-05)
 
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 )
+
+// API documents are compiled into the binary: the runtime image is FROM scratch.
+//
+//go:embed openapi/reconciliation.yaml docs/swagger.yaml docs/swagger.json
+var docFiles embed.FS
+
+func serveDoc(path, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := docFiles.ReadFile(path)
+		if err != nil {
+			writeProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found", "document not available")
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write(data)
+	}
+}
 
 // @title           LabBank - S6-RCN Reconciliation & Exceptions Service API
 // @version         1.0.0
@@ -292,6 +311,7 @@ type Money struct {
 type Discrepancy struct {
 	ID                   string    `json:"id"`
 	JobID                string    `json:"job_id"`
+	AccountID            string    `json:"account_id"`
 	TransactionReference string    `json:"transaction_reference"`
 	Type                 string    `json:"type"`
 	Status               string    `json:"status"`
@@ -466,6 +486,29 @@ func (s *Server) initDB() error {
 	)
 	DELETE FROM exceptions
 	WHERE id IN (SELECT id FROM ranked WHERE rn > 1);
+
+	ALTER TABLE exceptions DROP CONSTRAINT IF EXISTS exceptions_discrepancy_type_check;
+	ALTER TABLE exceptions ADD CONSTRAINT exceptions_discrepancy_type_check
+		CHECK (discrepancy_type IN ('AMOUNT_MISMATCH', 'MISSING_IN_LEDGER', 'MISSING_IN_SETTLEMENT', 'STATUS_CONFLICT', 'DUPLICATE_ENTRY'));
+
+	CREATE TABLE IF NOT EXISTS correction_proposals (
+		id             UUID         PRIMARY KEY,
+		exception_id   UUID         NOT NULL REFERENCES exceptions(id),
+		action_type    VARCHAR(40)  NOT NULL CHECK (action_type IN ('LEDGER_ADJUSTMENT', 'LEDGER_REVERSAL', 'SETTLEMENT_FOLLOW_UP')),
+		amount         BIGINT       NOT NULL CHECK (amount >= 0),
+		currency       CHAR(3)      NOT NULL DEFAULT 'IRR',
+		reason         TEXT         NOT NULL,
+		status         VARCHAR(20)  NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+		proposed_by    VARCHAR(100) NOT NULL,
+		decided_by     VARCHAR(100),
+		decision_notes TEXT,
+		created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+		decided_at     TIMESTAMPTZ
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS correction_proposals_one_pending
+		ON correction_proposals (exception_id) WHERE status = 'PENDING';
+	CREATE INDEX IF NOT EXISTS correction_proposals_by_exception
+		ON correction_proposals (exception_id, created_at, id);
 
 	CREATE INDEX IF NOT EXISTS idx_exceptions_account_id ON exceptions(account_id);
 	CREATE INDEX IF NOT EXISTS idx_exceptions_status_created ON exceptions(status, created_at DESC);
@@ -774,6 +817,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 	query := `
 		SELECT id,
 		       COALESCE(job_id::text, ''),
+		       account_id::text,
 		       reference_id::text,
 		       CASE discrepancy_type
 		            WHEN 'MISSING_IN_SETTLEMENT' THEN 'MISSING_IN_GATEWAY'
@@ -803,7 +847,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var d Discrepancy
 		var ledgerAmt, gatewayAmt, diffAmt int64
-		if err := rows.Scan(&d.ID, &d.JobID, &d.TransactionReference, &d.Type, &d.Status,
+		if err := rows.Scan(&d.ID, &d.JobID, &d.AccountID, &d.TransactionReference, &d.Type, &d.Status,
 			&ledgerAmt, &gatewayAmt, &diffAmt, &d.Description,
 			&d.ResolutionNotes, &d.ResolvedBy, &d.Version, &d.CreatedAt); err != nil {
 			logJSON("ERROR", s.cfg.ServiceName, correlationID(r), "list exceptions scan failed", map[string]any{"error": err.Error()})
@@ -838,7 +882,8 @@ func main() {
 	cfg := loadConfig()
 
 	// Connect to PostgreSQL
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+	// timezone=UTC: timestamps are returned in UTC regardless of the server default (GEN-05).
+	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s&timezone=UTC",
 		cfg.DBUser, cfg.DBPassword, cfg.DBHost, cfg.DBPort, cfg.DBName, cfg.DBSSLMode)
 
 	db, err := sql.Open("postgres", connStr)
@@ -868,16 +913,21 @@ func main() {
 		s5Client: s5Client,
 	}
 
-	// Try verifying DB connection
-	if err := db.Ping(); err != nil {
-		logJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("Database ping failed (will retry on /ready): %v", err), nil)
+	// Migrate the schema. If PostgreSQL is not reachable yet, keep retrying in the background
+	// so the service becomes usable without a restart once the database comes up.
+	if err := srv.initDB(); err != nil {
+		logJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("DB schema init failed, retrying in background: %v", err), nil)
+		go func() {
+			for {
+				time.Sleep(3 * time.Second)
+				if err := srv.initDB(); err == nil {
+					logJSON("INFO", cfg.ServiceName, "", "Database tables initialized and verified", nil)
+					return
+				}
+			}
+		}()
 	} else {
-		logJSON("INFO", cfg.ServiceName, "", "Connected successfully to PostgreSQL", nil)
-		if err := srv.initDB(); err != nil {
-			logJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("DB schema init warning: %v", err), nil)
-		} else {
-			logJSON("INFO", cfg.ServiceName, "", "Database tables initialized and verified", nil)
-		}
+		logJSON("INFO", cfg.ServiceName, "", "Database tables initialized and verified", nil)
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -903,6 +953,22 @@ func main() {
 		})
 	}
 
+	handler := srv.routes()
+
+	server := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	logJSON("INFO", cfg.ServiceName, "", fmt.Sprintf("Service S6-RCN starting on %s", cfg.ListenAddr), nil)
+	log.Fatal(server.ListenAndServe())
+}
+
+// routes builds the complete HTTP handler of the service.
+func (srv *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 
 	// 1. GET /health (Liveness health check - GEN-10)
@@ -930,19 +996,18 @@ func main() {
 	// 6. Ledger trial balance audit endpoint (upstream S2 check)
 	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
 
-	// 7. Serve OpenAPI & Swagger files
-	mux.HandleFunc("GET /docs/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		http.ServeFile(w, r, "openapi/reconciliation.yaml")
-	})
-	mux.HandleFunc("GET /docs/swagger.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		http.ServeFile(w, r, "docs/swagger.yaml")
-	})
-	mux.HandleFunc("GET /docs/swagger.json", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		http.ServeFile(w, r, "docs/swagger.json")
-	})
+	// 7. Case handling and human-approved correction proposals
+	mux.HandleFunc("POST /api/v1/exceptions/{id}/review", srv.StartReviewHandler)
+	mux.HandleFunc("POST /api/v1/exceptions/{id}/correction-proposals", srv.CreateProposalHandler)
+	mux.HandleFunc("GET /api/v1/exceptions/{id}/correction-proposals", srv.ListProposalsHandler)
+	mux.HandleFunc("GET /api/v1/correction-proposals/{id}", srv.GetProposalHandler)
+	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/approve", srv.ApproveProposalHandler)
+	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/reject", srv.RejectProposalHandler)
+
+	// 8. OpenAPI & Swagger files
+	mux.HandleFunc("GET /docs/openapi.yaml", serveDoc("openapi/reconciliation.yaml", "text/yaml; charset=utf-8"))
+	mux.HandleFunc("GET /docs/swagger.yaml", serveDoc("docs/swagger.yaml", "text/yaml; charset=utf-8"))
+	mux.HandleFunc("GET /docs/swagger.json", serveDoc("docs/swagger.json", "application/json; charset=utf-8"))
 
 	// 6. Serve Swagger UI at /swagger/
 	mux.HandleFunc("GET /swagger/", func(w http.ResponseWriter, r *http.Request) {
@@ -988,16 +1053,38 @@ func main() {
 		w.Write([]byte(html))
 	})
 
-	handler := srv.correlationMiddleware(corsMiddleware(mux))
-
-	server := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-
-	logJSON("INFO", cfg.ServiceName, "", fmt.Sprintf("Service S6-RCN starting on %s", cfg.ListenAddr), nil)
-	log.Fatal(server.ListenAndServe())
+	return srv.correlationMiddleware(corsMiddleware(problemFallback(mux)))
 }
+
+// problemFallback turns ServeMux's plain-text 404 and 405 replies into RFC 9457 responses (GEN-06).
+func problemFallback(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, pattern := mux.Handler(r)
+		if pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		probe := &headerProbe{header: http.Header{}}
+		h.ServeHTTP(probe, r)
+		switch probe.status {
+		case http.StatusNotFound:
+			writeProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found",
+				fmt.Sprintf("No route for %s", r.URL.Path))
+		case http.StatusMethodNotAllowed:
+			w.Header().Set("Allow", probe.header.Get("Allow"))
+			writeProblem(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed",
+				fmt.Sprintf("Method %s is not allowed for %s", r.Method, r.URL.Path))
+		default:
+			mux.ServeHTTP(w, r)
+		}
+	})
+}
+
+type headerProbe struct {
+	header http.Header
+	status int
+}
+
+func (p *headerProbe) Header() http.Header         { return p.header }
+func (p *headerProbe) Write(b []byte) (int, error) { return len(b), nil }
+func (p *headerProbe) WriteHeader(code int)        { p.status = code }

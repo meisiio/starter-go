@@ -21,7 +21,43 @@ import (
 const (
 	canonicalReconciliationOp = "POST /api/v1/reconciliation-runs"
 	idempotencyRetention      = 24 * time.Hour
+
+	// maxReconciliationDays caps how many daily S5 reports a single run may request.
+	maxReconciliationDays = 31
 )
+
+// tehranBusinessDates returns every Asia/Tehran calendar date touched by the half-open
+// window [from, to). GEN-05: instants are UTC, but "day" calculations use Asia/Tehran.
+func tehranBusinessDates(from, to time.Time) []string {
+	loc, err := time.LoadLocation("Asia/Tehran")
+	if err != nil {
+		loc = time.FixedZone("Asia/Tehran", 3*3600+1800)
+	}
+	f, l := from.In(loc), to.Add(-time.Nanosecond).In(loc)
+	day := time.Date(f.Year(), f.Month(), f.Day(), 0, 0, 0, 0, time.UTC)
+	last := time.Date(l.Year(), l.Month(), l.Day(), 0, 0, 0, 0, time.UTC)
+	var dates []string
+	for !day.After(last) && len(dates) <= maxReconciliationDays {
+		dates = append(dates, day.Format("2006-01-02"))
+		day = day.AddDate(0, 0, 1)
+	}
+	return dates
+}
+
+// fetchSettlementReports merges the daily S5 reports of all given business dates.
+// If any day cannot be fetched the whole source is treated as unavailable, because
+// comparing against an incomplete report would raise false MISSING_IN_SETTLEMENT cases.
+func fetchSettlementReports(ctx context.Context, c *S5Client, dates []string) (*SettlementReportResponse, error) {
+	merged := &SettlementReportResponse{}
+	for _, date := range dates {
+		rep, err := c.FetchSettlementReport(ctx, date)
+		if err != nil {
+			return nil, err
+		}
+		merged.Transactions = append(merged.Transactions, rep.Transactions...)
+	}
+	return merged, nil
+}
 
 // CreateReconciliationRequest matches OpenAPI CreateReconciliationRequest.
 type CreateReconciliationRequest struct {
@@ -177,6 +213,10 @@ func deterministicUUID(raw string) string {
 
 // reconcileRecords compares S2 ledger entries, S3 transfers, and S5 daily settlement items
 // and produces matched counts plus deterministic discrepancy records.
+func outsideWindow(t, from, to time.Time) bool {
+	return !t.IsZero() && (t.Before(from) || t.After(to))
+}
+
 func reconcileRecords(
 	entries []JournalEntryDto,
 	s2OK bool,
@@ -204,15 +244,30 @@ func reconcileRecords(
 			strings.Join(outcome.MissingSources, ", "))
 	}
 
-	// Index S2 entries by reference_id (fallback to entry ID).
+	// Index S2 entries by reference_id (fallback to entry ID). A REVERSAL may share the
+	// reference of the entry it corrects; the original entry is the one we compare.
 	ledgerByRef := make(map[string]JournalEntryDto, len(entries))
+	type postingKey struct{ ref, entryType string }
+	postings := make(map[postingKey][]JournalEntryDto)
+	seenEntryIDs := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		if seenEntryIDs[e.ID] {
+			continue // the same row delivered twice (e.g. across pages) is not a double posting
+		}
+		seenEntryIDs[e.ID] = true
 		ref := e.ID
 		if e.ReferenceID != nil && *e.ReferenceID != "" {
 			ref = *e.ReferenceID
 		}
-		ledgerByRef[ref] = e
+		k := postingKey{ref, e.EntryType}
+		postings[k] = append(postings[k], e)
+		if prev, ok := ledgerByRef[ref]; !ok || (prev.EntryType == "REVERSAL" && e.EntryType != "REVERSAL") {
+			ledgerByRef[ref] = e
+		}
 	}
+
+	// References that already failed a check and therefore must never be counted as matched.
+	suspect := make(map[string]bool)
 
 	seenDiscrepancies := make(map[string]bool)
 	addDiscrepancy := func(d DetectedDiscrepancy) {
@@ -232,6 +287,63 @@ func reconcileRecords(
 			}
 		}
 		return defaultAccountID
+	}
+
+	// 0a. The same reference posted more than once with the same entry type.
+	if s2OK {
+		for k, group := range postings {
+			if len(group) < 2 || k.entryType == "REVERSAL" {
+				continue
+			}
+			suspect[k.ref] = true
+			first := ledgerByRef[k.ref]
+			var sum int64
+			for _, e := range group {
+				sum += e.TotalAmount
+			}
+			entryID := deterministicUUID(first.ID)
+			addDiscrepancy(DetectedDiscrepancy{
+				AccountID:        accountFromEntry(first),
+				ReferenceID:      deterministicUUID(k.ref),
+				EntryID:          &entryID,
+				DiscrepancyType:  "DUPLICATE_ENTRY",
+				ExpectedAmount:   first.TotalAmount,
+				ActualAmount:     sum,
+				DifferenceAmount: first.TotalAmount - sum,
+				Currency:         "IRR",
+				Description:      fmt.Sprintf("Reference %s is posted %d times in S2 ledger as %s (total %d IRR)", k.ref, len(group), k.entryType, sum),
+			})
+		}
+	}
+
+	// 0b. S3 (Payments) vs S2 (Ledger): amount of completed transfers, and failed transfers that were posted.
+	if s2OK && s3OK {
+		for _, tr := range transfers {
+			entry, inS2 := ledgerByRef[tr.ID]
+			if !inS2 {
+				continue
+			}
+			switch tr.Status {
+			case "COMPLETED":
+				if entry.TotalAmount != tr.Amount.Amount {
+					suspect[tr.ID] = true
+					entryID := deterministicUUID(entry.ID)
+					addDiscrepancy(DetectedDiscrepancy{
+						AccountID:        accountFromEntry(entry),
+						ReferenceID:      deterministicUUID(tr.ID),
+						EntryID:          &entryID,
+						DiscrepancyType:  "AMOUNT_MISMATCH",
+						ExpectedAmount:   entry.TotalAmount,
+						ActualAmount:     tr.Amount.Amount,
+						DifferenceAmount: entry.TotalAmount - tr.Amount.Amount,
+						Currency:         "IRR",
+						Description:      fmt.Sprintf("Amount mismatch for %s: S2 ledger=%d IRR vs S3 payment=%d IRR", tr.ID, entry.TotalAmount, tr.Amount.Amount),
+					})
+				}
+			case "FAILED", "REJECTED":
+				suspect[tr.ID] = true
+			}
+		}
 	}
 
 	// 1. Reconcile S2 (Ledger) vs S5 (Settlement) when both are available.
@@ -266,8 +378,10 @@ func reconcileRecords(
 					})
 				} else {
 					outcome.TotalChecked++
-					outcome.MatchedCount++
-					outcome.TotalAmountReconciled += entry.TotalAmount
+					if !suspect[ref] {
+						outcome.MatchedCount++
+						outcome.TotalAmountReconciled += entry.TotalAmount
+					}
 				}
 				continue
 			}
@@ -304,7 +418,7 @@ func reconcileRecords(
 					Currency:         "IRR",
 					Description:      fmt.Sprintf("Status conflict for %s: posted in S2 ledger but %s in S5 settlement", ref, stlTx.Status),
 				})
-			} else {
+			} else if !suspect[ref] {
 				outcome.MatchedCount++
 				outcome.TotalAmountReconciled += entry.TotalAmount
 			}
@@ -331,11 +445,17 @@ func reconcileRecords(
 			}
 		}
 	} else if s2OK {
-		// Partial run with S2 available (e.g. S5 unavailable — Scenario 1): count checked ledger entries.
-		for _, entry := range entries {
+		// Partial run with S2 available but S5 down (Scenario 1). External transfers could not
+		// be verified, so they are neither checked nor matched.
+		for ref, entry := range ledgerByRef {
+			if entry.EntryType == "TRANSFER_EXTERNAL" {
+				continue
+			}
 			outcome.TotalChecked++
-			outcome.MatchedCount++
-			outcome.TotalAmountReconciled += entry.TotalAmount
+			if !suspect[ref] {
+				outcome.MatchedCount++
+				outcome.TotalAmountReconciled += entry.TotalAmount
+			}
 		}
 	}
 
@@ -422,6 +542,12 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 			"to_time must be strictly after from_time")
 		return
 	}
+	businessDates := tehranBusinessDates(fromTime, toTime)
+	if len(businessDates) > maxReconciliationDays {
+		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Window",
+			fmt.Sprintf("the window may span at most %d Asia/Tehran calendar days", maxReconciliationDays))
+		return
+	}
 
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	reqHash := canonicalRequestHash(rawBody)
@@ -453,7 +579,7 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Execute reconciliation against configured upstream clients (S2, S3, S5).
-	businessDate := fromTime.Format("2006-01-02")
+	businessDate := businessDates[0]
 	var outcome ReconciliationOutcome
 	hasUpstreams := s.s2Client != nil || s.s3Client != nil || s.s5Client != nil
 
@@ -524,7 +650,7 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 
 		if s.s5Client != nil {
 			configuredN++
-			settlement, s5Err = s.s5Client.FetchSettlementReport(ctx, businessDate)
+			settlement, s5Err = fetchSettlementReports(ctx, s.s5Client, businessDates)
 			if s5Err != nil {
 				s5OK = false
 				failedN++
@@ -543,6 +669,24 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 		if configuredN > 0 && failedN == configuredN {
 			writeUpstreamError(w, r, firstSrc, firstErr)
 			return
+		}
+
+		if settlement != nil && s2OK {
+			// Daily reports cover whole days; S2 was queried for the exact window. Drop S5 rows
+			// settled outside the window unless S2 returned their posting.
+			posted := make(map[string]bool, len(entries))
+			for _, e := range entries {
+				if e.ReferenceID != nil {
+					posted[*e.ReferenceID] = true
+				}
+			}
+			kept := settlement.Transactions[:0]
+			for _, t := range settlement.Transactions {
+				if posted[t.TransferID] || !outsideWindow(t.SettledAt, fromTime, toTime) {
+					kept = append(kept, t)
+				}
+			}
+			settlement.Transactions = kept
 		}
 
 		outcome = reconcileRecords(entries, s2OK, transfers, s3OK, settlement, s5OK)
@@ -787,14 +931,24 @@ func (s *Server) GetReconciliationJobHandler(w http.ResponseWriter, r *http.Requ
 
 // ListReconciliationJobsHandler serves GET /api/v1/reconciliation-runs and GET /api/v1/reconciliations/jobs
 // so callers (e.g. frontend after a 503/504 uncertain response) can inspect recent runs.
+// Newest first, keyset pagination on (started_at, id) with limit/cursor (GEN-09).
 func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `
+	limit, cursor, ok := parsePageParams(w, r, 20)
+	if !ok {
+		return
+	}
+	query := `
 		SELECT id::text, status, matched_count, discrepancy_count, total_amount,
 		       started_at, completed_at, from_time, to_time, error_message
-		FROM reconciliation_jobs
-		ORDER BY started_at DESC
-		LIMIT 20
-	`)
+		FROM reconciliation_jobs`
+	args := []any{limit + 1}
+	if cursor != nil {
+		query += ` WHERE (started_at, id) < ($2::timestamptz, $3::uuid)`
+		args = append(args, cursor.CreatedAt, cursor.ID)
+	}
+	query += ` ORDER BY started_at DESC, id DESC LIMIT $1`
+
+	rows, err := s.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
 		return
@@ -816,19 +970,18 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
 			return
 		}
+		job.CreatedAt = job.CreatedAt.UTC()
 		job.TotalAmountReconciled = Money{Amount: totalAmt, Currency: "IRR"}
+		job.FromTime = job.CreatedAt.Add(-24 * time.Hour)
 		if fromTime.Valid {
-			job.FromTime = fromTime.Time
-		} else {
-			job.FromTime = job.CreatedAt.Add(-24 * time.Hour)
+			job.FromTime = fromTime.Time.UTC()
 		}
+		job.ToTime = job.CreatedAt
 		if toTime.Valid {
-			job.ToTime = toTime.Time
-		} else {
-			job.ToTime = job.CreatedAt
+			job.ToTime = toTime.Time.UTC()
 		}
 		if completedAt.Valid {
-			t := completedAt.Time
+			t := completedAt.Time.UTC()
 			job.CompletedAt = &t
 		}
 		if errMsg.Valid && errMsg.String != "" {
@@ -837,9 +990,21 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 		}
 		jobs = append(jobs, job)
 	}
+	if err := rows.Err(); err != nil {
+		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		return
+	}
+
+	var next *string
+	if len(jobs) > limit {
+		jobs = jobs[:limit]
+		last := jobs[limit-1]
+		token := exceptionCursor{CreatedAt: last.CreatedAt, ID: last.ID}.encode()
+		next = &token
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": jobs})
+	_ = json.NewEncoder(w).Encode(map[string]any{"items": jobs, "next_cursor": next})
 }
 
 // GetTrialBalanceHandler queries S2 Ledger trial balance with timeout/retry and maps upstream
