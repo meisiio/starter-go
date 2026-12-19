@@ -86,6 +86,39 @@ func main() {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "next_cursor": nil})
 		})
+		// Single entry (used to verify the amount of a reversal approval). The seeded case entry
+		// and the generated stub entries exist; anything else is 404.
+		mux.HandleFunc("GET /api/v1/journal-entries/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id := r.PathValue("id")
+			var amt int64
+			switch {
+			case id == "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11":
+				amt = 25000000
+			case strings.HasPrefix(id, "0192a7e9-0001-7000-8000-"):
+				n, err := strconv.Atoi(strings.TrimPrefix(id, "0192a7e9-0001-7000-8000-"))
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				amt = int64(1000000 * n)
+				if n == 0 {
+					amt = 10000000
+				}
+			default:
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"title": "Resource not found", "status": 404, "code": "NOT_FOUND"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": id, "entry_type": "TRANSFER_EXTERNAL", "total_amount": amt,
+				"lines": []map[string]any{
+					{"line_no": 1, "account_id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "direction": "DEBIT", "amount": amt},
+					{"line_no": 2, "account_id": "b1ffcd00-0d1c-4fe9-cc7e-7cc0ce491b22", "direction": "CREDIT", "amount": amt},
+				},
+			})
+		})
 		mux.HandleFunc("GET /api/v1/reports/trial-balance", func(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[S2-STUB] %s %s cid=%s", r.Method, r.URL.String(), r.Header.Get("X-Correlation-ID"))
 			w.Header().Set("Content-Type", "application/json")

@@ -140,6 +140,17 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 				return nil, conflictError("Correction Proposal Pending",
 					fmt.Sprintf("Exception %s has a correction proposal awaiting approval. Approve or reject it first.", id))
 			}
+			var outstanding bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM reversal_approvals
+				              WHERE case_id = $1 AND status = 'APPROVED' AND expires_at > NOW())
+			`, id).Scan(&outstanding); err != nil {
+				return nil, err
+			}
+			if outstanding {
+				return nil, conflictError("Reversal Approval Outstanding",
+					fmt.Sprintf("Exception %s has an unexpired reversal approval. Revoke it or wait until it is consumed or expires.", id))
+			}
 			return updateExceptionTx(ctx, tx, id, targetStatus, &req.Notes, &req.OperatorUsername)
 		})
 }

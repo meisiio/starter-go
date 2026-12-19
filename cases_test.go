@@ -347,3 +347,18 @@ func TestReconcileUnverifiedExternalIsNotMatchedWhenS5Down(t *testing.T) {
 		t.Fatalf("unexpected outcome: %+v", o)
 	}
 }
+
+func TestReconcileDuplicateEntryPointsAtTheLaterPosting(t *testing.T) {
+	ref := "11111111-1111-4111-8111-111111111111"
+	orig, dup := "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// the duplicate is listed first on purpose: order of the list must not matter
+	e := []JournalEntryDto{
+		{ID: dup, EntryNumber: 2, ReferenceID: &ref, EntryType: "TRANSFER_INTERNAL", TotalAmount: 100, PostedAt: t0.Add(time.Second)},
+		{ID: orig, EntryNumber: 1, ReferenceID: &ref, EntryType: "TRANSFER_INTERNAL", TotalAmount: 100, PostedAt: t0},
+	}
+	o := reconcileRecords(e, true, nil, true, &SettlementReportResponse{}, true)
+	if o.DiscrepancyCount != 1 || o.Discrepancies[0].EntryID == nil || *o.Discrepancies[0].EntryID != dup {
+		t.Fatalf("entry_id must be the duplicate posting %s, got %+v", dup, o.Discrepancies)
+	}
+}

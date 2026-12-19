@@ -297,11 +297,16 @@ func reconcileRecords(
 			}
 			suspect[k.ref] = true
 			first := ledgerByRef[k.ref]
+			// The entry to reverse is the later posting, not the original one.
+			dup := group[0]
 			var sum int64
 			for _, e := range group {
 				sum += e.TotalAmount
+				if e.PostedAt.After(dup.PostedAt) || (e.PostedAt.Equal(dup.PostedAt) && e.EntryNumber > dup.EntryNumber) {
+					dup = e
+				}
 			}
-			entryID := deterministicUUID(first.ID)
+			entryID := deterministicUUID(dup.ID)
 			addDiscrepancy(DetectedDiscrepancy{
 				AccountID:        accountFromEntry(first),
 				ReferenceID:      deterministicUUID(k.ref),
