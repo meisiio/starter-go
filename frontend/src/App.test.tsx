@@ -69,6 +69,35 @@ describe('App (component tests)', () => {
     expect(screen.getByText('AMOUNT_MISMATCH')).toBeInTheDocument();
   });
 
+  it('loads the next page with the cursor and then hides the button', async () => {
+    const item = (ref: string) => ({
+      id: ref,
+      transaction_reference: ref,
+      type: 'AMOUNT_MISMATCH',
+      status: 'OPEN',
+      version: 1,
+      ledger_amount: { amount: 2, currency: 'IRR' },
+      gateway_amount: { amount: 1, currency: 'IRR' },
+      difference_amount: { amount: 1, currency: 'IRR' },
+      description: 'd',
+      created_at: '2026-11-08T08:00:00Z',
+    });
+    mockBackend(undefined);
+    const base = get.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+    get.mockImplementation(async (path: string, options?: { params?: { query?: { cursor?: string } } }) => {
+      if (path !== '/api/v1/exceptions') return base(path, options);
+      const second = options?.params?.query?.cursor === 'c1';
+      return { data: { items: [item(second ? 'ref-2' : 'ref-1')], next_cursor: second ? null : 'c1' }, response: ok };
+    });
+
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+
+    expect(await screen.findByText('ref-2')).toBeInTheDocument();
+    expect(screen.getByText('ref-1')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+  });
+
   it('shows a readable message when the API answers with Problem Details', async () => {
     mockBackend({
       error: {
