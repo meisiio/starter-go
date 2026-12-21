@@ -12,3 +12,5 @@ target
 .env.*
 README.md
 scripts
+stub/data
+perf

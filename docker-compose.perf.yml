@@ -1,0 +1,54 @@
+# Session 11: performance setup, layered on top of docker-compose.yml.
+#   export COMPOSE_PATH_SEPARATOR=: COMPOSE_FILE=docker-compose.yml:docker-compose.perf.yml
+#   python stub/gen_s6_data.py  (run inside stub/)  then  bash perf/s6-bench.sh baseline
+services:
+  postgres:
+    cpus: "2"
+    mem_limit: 1g
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+
+  rcn:
+    cpus: "2"
+    mem_limit: 1g
+    environment:
+      S2_LEDGER_BASE_URL: http://neighbours:9000
+      S3_PAYMENT_BASE_URL: http://neighbours:9000
+      S5_SETTLEMENT_BASE_URL: http://neighbours:9000
+      PPROF_ADDR: 0.0.0.0:6060
+    ports:
+      - "127.0.0.1:6060:6060"
+    depends_on:
+      neighbours:
+        condition: service_started
+
+  neighbours:
+    image: python:3.12-slim
+    working_dir: /stub
+    command: ["python", "perf_stub.py", "s6-sources.json"]
+    volumes: ["./stub:/stub:ro"]
+    ports: ["9000:9000"]
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+  k6:
+    image: grafana/k6:0.54.0
+    profiles: ["perf"]
+    working_dir: /perf
+    volumes:
+      - ./perf:/perf
