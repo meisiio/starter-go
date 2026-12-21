@@ -613,13 +613,18 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 
 		s2OK, s3OK, s5OK := true, true, true
 
+		fetchStart := time.Now()
+		var s2Took, s3Took, s5Took time.Duration
+
 		if s.s2Client != nil {
 			configuredN++
+			start := time.Now()
 			entries, s2Err = s.s2Client.FetchAllJournalEntries(ctx, JournalEntryQuery{
 				From:  &fromTime,
 				To:    &toTime,
 				Limit: 200,
 			})
+			s2Took = time.Since(start)
 			if s2Err != nil {
 				s2OK = false
 				failedN++
@@ -635,11 +640,13 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 
 		if s.s3Client != nil {
 			configuredN++
+			start := time.Now()
 			transfers, s3Err = s.s3Client.FetchAllTransfers(ctx, TransferQuery{
 				From:  &fromTime,
 				To:    &toTime,
 				Limit: 200,
 			})
+			s3Took = time.Since(start)
 			if s3Err != nil {
 				s3OK = false
 				failedN++
@@ -655,7 +662,9 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 
 		if s.s5Client != nil {
 			configuredN++
+			start := time.Now()
 			settlement, s5Err = fetchSettlementReports(ctx, s.s5Client, businessDates)
+			s5Took = time.Since(start)
 			if s5Err != nil {
 				s5OK = false
 				failedN++
@@ -668,6 +677,11 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+
+		logJSON("INFO", s.cfg.ServiceName, cid, "reconciliation sources fetched", map[string]any{
+			"s2_ms": s2Took.Milliseconds(), "s3_ms": s3Took.Milliseconds(), "s5_ms": s5Took.Milliseconds(),
+			"fetch_wall_ms": time.Since(fetchStart).Milliseconds(),
+		})
 
 		// If EVERY configured upstream source failed, no reconciliation data could be fetched at all:
 		// propagate RFC 9457 Problem Details (504 UPSTREAM_TIMEOUT or 503 SERVICE_UNAVAILABLE).

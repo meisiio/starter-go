@@ -990,6 +990,10 @@ func main() {
 		})
 	}
 
+	if addr := os.Getenv("PPROF_ADDR"); addr != "" {
+		go startPprof(addr)
+	}
+
 	handler := srv.routes()
 
 	server := &http.Server{
@@ -1096,7 +1100,10 @@ func (srv *Server) routes() http.Handler {
 		w.Write([]byte(html))
 	})
 
-	return srv.correlationMiddleware(corsMiddleware(problemFallback(mux)))
+	metrics := newHTTPMetrics()
+	mux.HandleFunc("GET /metrics", metrics.handler)
+
+	return srv.correlationMiddleware(corsMiddleware(metrics.middleware(problemFallback(mux))))
 }
 
 // problemFallback turns ServeMux's plain-text 404 and 405 replies into RFC 9457 responses (GEN-06).
