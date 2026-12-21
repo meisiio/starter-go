@@ -24,6 +24,8 @@ const (
 
 	// maxReconciliationDays caps how many daily S5 reports a single run may request.
 	maxReconciliationDays = 31
+
+	runWriteTimeout = 2 * time.Minute
 )
 
 // tehranBusinessDates returns every Asia/Tehran calendar date touched by the half-open
@@ -518,6 +520,10 @@ func reconcileRecords(
 func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cid := correlationID(r)
+
+	// The server-wide WriteTimeout (15 s) is shorter than a legal run (RCN-NFR-01 allows 60 s):
+	// a longer run committed but its response was lost. Not supported by test recorders, hence ignored.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(runWriteTimeout))
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {

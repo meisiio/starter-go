@@ -304,6 +304,9 @@ type statusResponseWriter struct {
 	status int
 }
 
+// Unwrap lets http.ResponseController reach the underlying connection.
+func (rw *statusResponseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
+
 func (rw *statusResponseWriter) WriteHeader(code int) {
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)
