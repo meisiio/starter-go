@@ -1,9 +1,9 @@
 {
   "name": "after",
   "runs": 1,
-  "min_s": 6.5,
-  "med_s": 6.5,
-  "max_s": 6.5,
+  "min_s": 7.5,
+  "med_s": 7.5,
+  "max_s": 7.5,
   "limit_s": 60,
   "met": true
 }

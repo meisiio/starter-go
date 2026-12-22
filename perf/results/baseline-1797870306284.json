@@ -1,0 +1,9 @@
+{
+  "name": "baseline",
+  "runs": 1,
+  "min_s": 13.5,
+  "med_s": 13.5,
+  "max_s": 13.5,
+  "limit_s": 60,
+  "met": true
+}
