@@ -1,4 +1,4 @@
-import { useState, useEffect, type FormEvent } from 'react';
+import { useState, useEffect, useRef, type FormEvent } from 'react';
 import './App.css';
 import { api } from './api/client';
 import { ProblemAlert } from './ProblemAlert';
@@ -144,18 +144,49 @@ export default function App() {
     }
   };
 
-  // Fetch exceptions
+  // GEN-09: the case list is loaded page by page with next_cursor.
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const listVersion = useRef(0); // a reload makes pages still in flight obsolete
+
+  const loadMoreExceptions = async () => {
+    if (!nextCursor || loadingMore) return;
+    const version = listVersion.current;
+    setLoadingMore(true);
+    try {
+      const { data, error } = await api.GET('/api/v1/exceptions', {
+        params: { query: { limit: 50, cursor: nextCursor } },
+      });
+      if (version !== listVersion.current) return;
+      if (error) {
+        setListProblem(error as Problem);
+        return;
+      }
+      setListProblem(null);
+      setExceptions((prev) => [...prev, ...((data?.items ?? []) as ExceptionItem[])]);
+      setNextCursor(data?.next_cursor ?? null);
+    } catch (err) {
+      console.error('Failed to load more exceptions', err);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  // Fetch exceptions (first page)
   const fetchExceptions = async () => {
+    listVersion.current += 1;
     setLoadingExceptions(true);
     try {
       const { data, error } = await api.GET('/api/v1/exceptions', { params: { query: { limit: 50 } } });
       if (error) {
         setListProblem(error as Problem);
         setExceptions([]);
+        setNextCursor(null);
         return;
       }
       setListProblem(null);
       setExceptions((data?.items ?? []) as ExceptionItem[]);
+      setNextCursor(data?.next_cursor ?? null);
     } catch (err) {
       console.error('Failed to load exceptions', err);
     } finally {
@@ -167,7 +198,8 @@ export default function App() {
   const handleCheckRunStatus = async () => {
     setCheckingStatus(true);
     try {
-      const { data, response } = await api.GET('/api/v1/reconciliation-runs');
+      // Independent requests: start both together instead of one after the other.
+      const [{ data, response }] = await Promise.all([api.GET('/api/v1/reconciliation-runs'), fetchExceptions()]);
       if (response.ok && data?.items) {
         const items = data.items as ReconciliationRunData[];
         setRecentRuns(items);
@@ -176,7 +208,6 @@ export default function App() {
           setRunUncertain(null);
         }
       }
-      await fetchExceptions();
     } catch (err) {
       console.error('Unable to refresh reconciliation run status', err);
     } finally {
@@ -844,6 +875,11 @@ export default function App() {
               )}
             </tbody>
           </table>
+          {nextCursor && (
+            <button type="button" className="btn-secondary btn-sm" onClick={loadMoreExceptions} disabled={loadingMore}>
+              {loadingMore ? 'Loading…' : 'Load more'}
+            </button>
+          )}
         </div>
       </section>
     </div>

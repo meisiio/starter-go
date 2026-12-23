@@ -1,0 +1,11 @@
+{
+  "port": 9000,
+  "routes": [
+    {"method": "GET", "path": "/api/v1/transfers", "delay_ms": 10,
+     "list": "data/transfers.jsonl", "order": "created_at", "range": {"from": "created_at", "to": "created_at"}, "max_limit": 200},
+    {"method": "GET", "path": "/api/v1/journal-entries", "delay_ms": 5,
+     "list": "data/entries.jsonl", "order": "posted_at", "range": {"from": "posted_at", "to": "posted_at"}, "max_limit": 200},
+    {"method": "GET", "path": "/api/v1/settlement-reports", "delay_ms": 50,
+     "lookup": "data/settlement.jsonl", "key": "date", "param": "date", "wrap": "transactions"}
+  ]
+}

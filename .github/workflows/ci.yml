@@ -99,3 +99,30 @@ jobs:
 
       - name: Build
         run: npm run build
+  # Session 11: guard against large performance regressions (not the NFR measurement itself).
+  perf-smoke:
+    runs-on: ubuntu-latest
+    needs: [backend]
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.perf.yml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate small source data (10,000 transfers)
+        run: cd stub && python3 gen_s6_data.py --transfers 10000
+
+      - name: Start the service, its database and the stub
+        run: |
+          docker compose up -d --build postgres neighbours rcn
+          timeout 120 bash -c 'until curl -fs localhost:8086/ready && curl -fs localhost:9000/stub/stats; do sleep 2; done'
+
+      - name: One reconciliation run under 30 s with 200 exceptions
+        run: |
+          mkdir -p perf/results && chmod 777 perf/results
+          cp perf/seed-ci.sql perf/seed.sql
+          bash perf/s6-bench.sh ci 30 1
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 200 rcn neighbours

@@ -1,0 +1,13 @@
+# Prometheus for one team's local Compose (session 11).
+# Change three things: job_name, the target "<service>:<port>", and metrics_path.
+#   Go, C#, Python:  /metrics
+#   Spring Boot:     /actuator/prometheus
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: reconciliation
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["rcn:8086"]
