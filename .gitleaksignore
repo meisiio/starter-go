@@ -1,0 +1,9 @@
+# False positive: example Idempotency-Key value in a curl command of the session 9 report
+# (a request identifier chosen by the client, not a credential).
+608ed7bcff7600b7d7fbe1f1c6c67ec03b882bfe:docs/reports/session-09.md:generic-api-key:16
+# Same example, second curl command of the same report.
+608ed7bcff7600b7d7fbe1f1c6c67ec03b882bfe:docs/reports/session-09.md:generic-api-key:51
+# The same two examples in the original branch commit (before the squash merge).
+179e23ffb23414072e5b00a3d58ec1bff6ae1e14:docs/reports/session-09.md:generic-api-key:16
+# Second curl command, original branch commit.
+179e23ffb23414072e5b00a3d58ec1bff6ae1e14:docs/reports/session-09.md:generic-api-key:51
