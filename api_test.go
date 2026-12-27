@@ -14,24 +14,9 @@ import (
 //
 // The error paths below are answered before any SQL runs, so Server{db: nil} is enough.
 
-// lab5Router mirrors the route table of main() so requests reach the handlers exactly as
-// in production (including r.PathValue). Keep it in sync with main().
+// lab5Router is the production route table behind the test identity helper.
 func lab5Router(srv *Server) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", srv.HealthCheckHandler)
-	mux.HandleFunc("GET /ready", srv.ReadinessCheckHandler)
-	mux.HandleFunc("GET /api/v1/exceptions", srv.ListExceptionsHandler)
-	mux.HandleFunc("GET /api/v1/exceptions/{id}", srv.GetExceptionHandler)
-	mux.HandleFunc("PATCH /api/v1/exceptions/{id}/resolve", srv.ResolveExceptionHandler)
-	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.GetAccountExceptionsHandler)
-	mux.HandleFunc("POST /api/v1/reconciliation-runs", srv.TriggerJobHandler)
-	mux.HandleFunc("GET /api/v1/reconciliation-runs", srv.ListReconciliationJobsHandler)
-	mux.HandleFunc("GET /api/v1/reconciliation-runs/{id}", srv.GetReconciliationJobHandler)
-	mux.HandleFunc("POST /api/v1/reconciliations/jobs", srv.TriggerJobHandler)
-	mux.HandleFunc("GET /api/v1/reconciliations/jobs", srv.ListReconciliationJobsHandler)
-	mux.HandleFunc("GET /api/v1/reconciliations/jobs/{id}", srv.GetReconciliationJobHandler)
-	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
-	return srv.correlationMiddleware(corsMiddleware(mux))
+	return testAuth(srv, srv.routes())
 }
 
 func lab5Do(h http.Handler, method, target string, headers map[string]string) *httptest.ResponseRecorder {

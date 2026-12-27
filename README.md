@@ -113,3 +113,11 @@ export TEST_DATABASE_URL='postgres://admin:password@localhost:5432/labbank_recon
 go test -race ./...
 go test -tags openapi -run OpenAPI -v .   # responses vs. the OpenAPI contract
 ```
+
+## Authentication (session 12)
+
+Every `/api/v1` endpoint needs `Authorization: Bearer <token>`. Create operator tokens with
+`bash scripts/new_operator_token.sh <name>` and put the printed hash lines in `RCN_OPERATORS`.
+S2 and S1 each have their own service key; the variable names are listed in `.env.example`.
+The dashboard is served with security headers on http://localhost:8096.
+See `docs/threat-model.md` and `docs/security.md`.

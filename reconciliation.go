@@ -526,7 +526,12 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 	// a longer run committed but its response was lost. Not supported by test recorders, hence ignored.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(runWriteTimeout))
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeTooLarge(w, r)
+		return
+	}
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Body", "failed to read request body")
 		return
@@ -538,6 +543,14 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid JSON", "request body must be valid JSON")
 			return
 		}
+	}
+
+	switch reqBody.Scope {
+	case "", "ALL", "SATNA", "PAYA", "INTERNAL":
+	default:
+		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Scope",
+			"scope must be one of ALL, SATNA, PAYA, INTERNAL")
+		return
 	}
 
 	now := time.Now().UTC()
@@ -579,7 +592,7 @@ func (s *Server) TriggerJobHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+			writeDBError(w, r, err, "Database Error")
 			return
 		}
 		if stored != nil {
@@ -935,7 +948,7 @@ func (s *Server) GetReconciliationJobHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		writeDBError(w, r, err, "Database Error")
 		return
 	}
 
@@ -984,7 +997,7 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 
 	rows, err := s.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		writeDBError(w, r, err, "Database Error")
 		return
 	}
 	defer rows.Close()
@@ -1001,7 +1014,7 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 		)
 		if err := rows.Scan(&job.ID, &job.Status, &job.MatchedCount, &job.DiscrepancyCount,
 			&totalAmt, &job.CreatedAt, &completedAt, &fromTime, &toTime, &errMsg); err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+			writeDBError(w, r, err, "Database Error")
 			return
 		}
 		job.CreatedAt = job.CreatedAt.UTC()
@@ -1025,7 +1038,7 @@ func (s *Server) ListReconciliationJobsHandler(w http.ResponseWriter, r *http.Re
 		jobs = append(jobs, job)
 	}
 	if err := rows.Err(); err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		writeDBError(w, r, err, "Database Error")
 		return
 	}
 

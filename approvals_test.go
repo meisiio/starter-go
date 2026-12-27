@@ -74,7 +74,7 @@ func newS2Fake(t *testing.T, debit int64) *s2Fake {
 
 func approvalsServer(t *testing.T, s2 *s2Fake) (*Server, http.Handler) {
 	t.Helper()
-	srv := &Server{cfg: Config{ServiceName: "S6-RCN", ApprovalsToken: testToken, S2ReverseToken: "reverse-token", ApprovalTTLMinutes: 30},
+	srv := &Server{cfg: Config{ServiceName: "S6-RCN", S2ApprovalsKeyHash: hashToken(testToken), S2ReverseToken: "reverse-token", ApprovalTTLMinutes: 30},
 		db: lab5IsolatedDB(t)}
 	if s2 != nil {
 		srv.s2Client = NewS2Client(S2ClientConfig{BaseURL: s2.URL, Timeout: 2 * time.Second, ReverseToken: "reverse-token",
@@ -83,7 +83,7 @@ func approvalsServer(t *testing.T, s2 *s2Fake) (*Server, http.Handler) {
 	if err := srv.initDB(); err != nil {
 		t.Fatalf("initDB: %v", err)
 	}
-	return srv, srv.routes()
+	return srv, testAuth(srv, srv.routes())
 }
 
 func authed(h http.Handler, method, path, key, body string) *httptest.ResponseRecorder {

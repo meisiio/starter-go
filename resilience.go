@@ -282,11 +282,14 @@ func resilientDo(
 // writeUpstreamError maps upstream timeout / unavailability errors to RFC 9457 Problem Details:
 // 504 UPSTREAM_TIMEOUT or 503 SERVICE_UNAVAILABLE.
 func writeUpstreamError(w http.ResponseWriter, r *http.Request, upstream string, err error) {
+	// err contains internal URLs: it goes to the log only.
+	logJSON("WARN", "S6-RCN", correlationID(r), "upstream request failed",
+		map[string]any{"destination": upstream, "error": err.Error()})
 	if errors.Is(err, ErrUpstreamTimeout) {
 		writeProblem(w, r, http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream Timeout",
-			fmt.Sprintf("Upstream dependency %s did not respond in time: %v", upstream, err))
+			fmt.Sprintf("Upstream dependency %s did not respond in time", upstream))
 		return
 	}
 	writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Service Unavailable",
-		fmt.Sprintf("Upstream dependency %s is unavailable: %v", upstream, err))
+		fmt.Sprintf("Upstream dependency %s is unavailable", upstream))
 }

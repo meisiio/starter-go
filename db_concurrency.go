@@ -73,6 +73,8 @@ func writeDBError(w http.ResponseWriter, r *http.Request, err error, fallbackTit
 		writeProblem(w, r, http.StatusConflict, "CONFLICT", "Concurrent Modification Conflict",
 			"Another request modified this resource at the same time. Please reload and retry.")
 	default:
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", fallbackTitle, err.Error())
+		// The driver message can reveal schema and hosts: log it, do not send it.
+		logJSON("ERROR", "S6-RCN", correlationID(r), "database error", map[string]any{"error": err.Error()})
+		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", fallbackTitle, "The request could not be processed")
 	}
 }

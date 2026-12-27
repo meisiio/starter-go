@@ -8,10 +8,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // Asia/Tehran must resolve inside the scratch image (GEN-05)
 
@@ -101,8 +106,38 @@ type Config struct {
 
 	// Reversal approvals (CSTAR-31).
 	ApprovalTTLMinutes int    // validity of an issued approval
-	ApprovalsToken     string // Bearer token S2 uses to call /approvals/* (scope approvals.consume)
 	S2ReverseToken     string // Bearer token S6 uses to call the S2 reverse endpoint (scope ledger.reverse)
+
+	// Session 12: identities of callers. Only SHA-256 hashes, never the keys themselves.
+	Operators           string   // "name:sha256hex,..." (RCN_OPERATORS)
+	S2ApprovalsKeyHash  string   // key S2 sends to /approvals/*
+	S1ExceptionsKeyHash string   // key S1 sends to /accounts/{id}/exceptions
+	CORSOrigins         []string // browser origins allowed by CORS; empty = CORS off
+}
+
+// keyHash returns the hash of a service key: NAME_SHA256 if set, otherwise the hash of the
+// first non-empty variable of names. The raw key is not kept.
+func keyHash(name string, names ...string) string {
+	if h := strings.TrimSpace(os.Getenv(name + "_SHA256")); h != "" {
+		return h
+	}
+	for _, n := range append([]string{name}, names...) {
+		if v := os.Getenv(n); v != "" {
+			return hashToken(v)
+		}
+	}
+	return ""
+}
+
+// parseOrigins reads a comma-separated allow-list. "*" is never accepted.
+func parseOrigins(raw string) []string {
+	var out []string
+	for _, o := range strings.Split(raw, ",") {
+		if o = strings.TrimSuffix(strings.TrimSpace(o), "/"); o != "" && o != "*" {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 func envInt(key string, fallback int) int {
@@ -182,8 +217,12 @@ func loadConfig() Config {
 		RabbitMQURL:          os.Getenv("RABBITMQ_URL"),
 		OutboxPollIntervalMs: envInt("OUTBOX_POLL_INTERVAL_MS", 500),
 		ApprovalTTLMinutes:   envInt("APPROVAL_TTL_MINUTES", 30),
-		ApprovalsToken:       os.Getenv("APPROVALS_CONSUME_TOKEN"),
 		S2ReverseToken:       os.Getenv("S2_REVERSE_TOKEN"),
+		Operators:            os.Getenv("RCN_OPERATORS"),
+		// APPROVALS_CONSUME_TOKEN is the pre-session-12 name, still accepted.
+		S2ApprovalsKeyHash:  keyHash("S2_TO_S6_APPROVALS_KEY", "APPROVALS_CONSUME_TOKEN"),
+		S1ExceptionsKeyHash: keyHash("S1_TO_S6_EXCEPTIONS_KEY"),
+		CORSOrigins:         parseOrigins(os.Getenv("CORS_ALLOWED_ORIGINS")),
 	}
 }
 
@@ -195,6 +234,9 @@ type Server struct {
 	s3Client    *S3Client
 	s5Client    *S5Client
 	outboxRelay *OutboxRelay
+
+	auth     *Authenticator
+	authOnce sync.Once
 }
 
 // ProblemDetails represents RFC 9457 error response (GEN-06).
@@ -260,15 +302,20 @@ type contextKey string
 
 const correlationKey contextKey = "correlation_id"
 
+// The caller's correlation id is logged, echoed and forwarded, so only a safe shape is kept.
+var correlationIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
 // correlationMiddleware propagates and assigns X-Correlation-ID (GEN-08).
 func (s *Server) correlationMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cid := r.Header.Get("X-Correlation-ID")
-		if cid == "" {
+		if !correlationIDPattern.MatchString(cid) {
 			cid = uuid.NewString()
 		}
 		w.Header().Set("X-Correlation-ID", cid)
 		ctx := context.WithValue(r.Context(), correlationKey, cid)
+		info := &requestInfo{}
+		ctx = context.WithValue(ctx, requestInfoKey{}, info)
 
 		start := time.Now()
 		rw := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
@@ -280,20 +327,40 @@ func (s *Server) correlationMiddleware(next http.Handler) http.Handler {
 			"path":        r.URL.Path,
 			"status":      rw.status,
 			"duration_ms": time.Since(start).Milliseconds(),
+			"actor":       info.actor,
 		})
 	})
 }
 
-// corsMiddleware sets CORS headers allowing frontend interaction without errors.
-func corsMiddleware(next http.Handler) http.Handler {
+// corsMiddleware allows only the configured origins. CORS is enforced by the browser only and
+// is not a replacement for authentication. The front end uses a same-origin proxy, so the
+// list is normally empty.
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Correlation-ID, Idempotency-Key")
-
+		if origin := r.Header.Get("Origin"); origin != "" && slices.Contains(s.cfg.CORSOrigins, origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Correlation-ID, Idempotency-Key")
+		}
+		if len(s.cfg.CORSOrigins) > 0 {
+			w.Header().Add("Vary", "Origin")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// securityHeaders adds browser-side protections to every response of the API.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		if !strings.HasPrefix(r.URL.Path, "/swagger/") { // Swagger UI loads scripts from a CDN
+			h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -634,7 +701,7 @@ func (s *Server) GetAccountExceptionsHandler(w http.ResponseWriter, r *http.Requ
 	accountUUID, err := uuid.Parse(idStr)
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Validation Error",
-			fmt.Sprintf("Invalid account UUID format: %q", idStr))
+			"Account id must be a UUID")
 		return
 	}
 
@@ -645,7 +712,7 @@ func (s *Server) GetAccountExceptionsHandler(w http.ResponseWriter, r *http.Requ
 		 OR EXISTS(SELECT 1 FROM exceptions WHERE account_id = $1)`,
 		accountUUID).Scan(&accountExists)
 	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		writeDBError(w, r, err, "Database Error")
 		return
 	}
 
@@ -662,7 +729,7 @@ func (s *Server) GetAccountExceptionsHandler(w http.ResponseWriter, r *http.Requ
 		ORDER BY created_at DESC
 	`, accountUUID)
 	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", err.Error())
+		writeDBError(w, r, err, "Database Error")
 		return
 	}
 	defer rows.Close()
@@ -682,7 +749,7 @@ func (s *Server) GetAccountExceptionsHandler(w http.ResponseWriter, r *http.Requ
 			&item.Status,
 			&item.CreatedAt,
 		); err != nil {
-			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Scan Error", err.Error())
+			writeDBError(w, r, err, "Database Error")
 			return
 		}
 		item.Difference = diffAmt
@@ -730,7 +797,8 @@ func (s *Server) ReadinessCheckHandler(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.db.PingContext(ctx); err != nil {
 		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Database Unavailable",
-			fmt.Sprintf("Failed to ping PostgreSQL database: %v", err))
+			"PostgreSQL is not reachable")
+		logJSON("WARN", s.cfg.ServiceName, correlationID(r), "database ping failed", map[string]any{"error": err.Error()})
 		return
 	}
 
@@ -832,7 +900,7 @@ func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
 		c, err := decodeExceptionCursor(v)
 		if err != nil {
 			writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid cursor",
-				"cursor is not a valid token: "+err.Error())
+				"cursor is not a valid token")
 			return
 		}
 		cursor = &c
@@ -922,9 +990,15 @@ func main() {
 
 	// Connect to PostgreSQL
 	// timezone=UTC: timestamps are returned in UTC regardless of the server default (GEN-05).
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s&timezone=UTC",
-		cfg.DBUser, cfg.DBPassword, cfg.DBHost, cfg.DBPort, cfg.DBName, cfg.DBSSLMode)
-
+	// url.UserPassword escapes special characters, so a parse error never prints the password.
+	dsn := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.DBUser, cfg.DBPassword),
+		Host:     net.JoinHostPort(cfg.DBHost, cfg.DBPort),
+		Path:     "/" + cfg.DBName,
+		RawQuery: url.Values{"sslmode": {cfg.DBSSLMode}, "timezone": {"UTC"}}.Encode(),
+	}
+	connStr := dsn.String()
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
@@ -945,7 +1019,16 @@ func main() {
 		Timeout: time.Duration(cfg.SettlementTimeoutMs) * time.Millisecond,
 	})
 
+	auth, err := newAuthenticator(cfg)
+	if err != nil {
+		log.Fatalf("invalid credential configuration: %v", err)
+	}
+	if cfg.Operators == "" {
+		logJSON("WARN", cfg.ServiceName, "", "RCN_OPERATORS is empty: every operator endpoint answers 401", nil)
+	}
+
 	srv := &Server{
+		auth:     auth,
 		cfg:      cfg,
 		db:       db,
 		s2Client: s2Client,
@@ -1003,6 +1086,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -1022,37 +1106,37 @@ func (srv *Server) routes() http.Handler {
 	mux.HandleFunc("GET /ready", srv.ReadinessCheckHandler)
 
 	// 3. GET /api/v1/exceptions (List discrepancies with pagination - GEN-09)
-	mux.HandleFunc("GET /api/v1/exceptions", srv.ListExceptionsHandler)
-	mux.HandleFunc("GET /api/v1/exceptions/{id}", srv.GetExceptionHandler)
-	mux.HandleFunc("PATCH /api/v1/exceptions/{id}/resolve", srv.ResolveExceptionHandler)
+	mux.HandleFunc("GET /api/v1/exceptions", srv.authorize(srv.ListExceptionsHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/exceptions/{id}", srv.authorize(srv.GetExceptionHandler, roleOperator))
+	mux.HandleFunc("PATCH /api/v1/exceptions/{id}/resolve", srv.authorize(srv.ResolveExceptionHandler, roleOperator))
 
 	// 4. GET /api/v1/accounts/{id}/exceptions (Loop endpoint for Team 1 Consumer - KAN-12)
-	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.GetAccountExceptionsHandler)
+	mux.HandleFunc("GET /api/v1/accounts/{id}/exceptions", srv.authorize(srv.GetAccountExceptionsHandler, roleOperator, roleExceptionsRO))
 
 	// 5. Reconciliation runs (canonical Session 9 path + legacy alias)
-	mux.HandleFunc("POST /api/v1/reconciliation-runs", srv.TriggerJobHandler)
-	mux.HandleFunc("GET /api/v1/reconciliation-runs", srv.ListReconciliationJobsHandler)
-	mux.HandleFunc("GET /api/v1/reconciliation-runs/{id}", srv.GetReconciliationJobHandler)
-	mux.HandleFunc("POST /api/v1/reconciliations/jobs", srv.TriggerJobHandler)
-	mux.HandleFunc("GET /api/v1/reconciliations/jobs", srv.ListReconciliationJobsHandler)
-	mux.HandleFunc("GET /api/v1/reconciliations/jobs/{id}", srv.GetReconciliationJobHandler)
+	mux.HandleFunc("POST /api/v1/reconciliation-runs", srv.authorize(srv.TriggerJobHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/reconciliation-runs", srv.authorize(srv.ListReconciliationJobsHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/reconciliation-runs/{id}", srv.authorize(srv.GetReconciliationJobHandler, roleOperator))
+	mux.HandleFunc("POST /api/v1/reconciliations/jobs", srv.authorize(srv.TriggerJobHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/reconciliations/jobs", srv.authorize(srv.ListReconciliationJobsHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/reconciliations/jobs/{id}", srv.authorize(srv.GetReconciliationJobHandler, roleOperator))
 
 	// 6. Ledger trial balance audit endpoint (upstream S2 check)
-	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.GetTrialBalanceHandler)
+	mux.HandleFunc("GET /api/v1/ledger/trial-balance", srv.authorize(srv.GetTrialBalanceHandler, roleOperator))
 
 	// 7. Case handling and human-approved correction proposals
-	mux.HandleFunc("POST /api/v1/exceptions/{id}/review", srv.StartReviewHandler)
-	mux.HandleFunc("POST /api/v1/exceptions/{id}/correction-proposals", srv.CreateProposalHandler)
-	mux.HandleFunc("GET /api/v1/exceptions/{id}/correction-proposals", srv.ListProposalsHandler)
-	mux.HandleFunc("GET /api/v1/correction-proposals/{id}", srv.GetProposalHandler)
-	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/approve", srv.ApproveProposalHandler)
-	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/reject", srv.RejectProposalHandler)
+	mux.HandleFunc("POST /api/v1/exceptions/{id}/review", srv.authorize(srv.StartReviewHandler, roleOperator))
+	mux.HandleFunc("POST /api/v1/exceptions/{id}/correction-proposals", srv.authorize(srv.CreateProposalHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/exceptions/{id}/correction-proposals", srv.authorize(srv.ListProposalsHandler, roleOperator))
+	mux.HandleFunc("GET /api/v1/correction-proposals/{id}", srv.authorize(srv.GetProposalHandler, roleOperator))
+	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/approve", srv.authorize(srv.ApproveProposalHandler, roleOperator))
+	mux.HandleFunc("POST /api/v1/correction-proposals/{id}/reject", srv.authorize(srv.RejectProposalHandler, roleOperator))
 
 	// 8. Reversal approvals: S2 calls GET and consume with the service token (CSTAR-31)
-	mux.HandleFunc("GET /api/v1/approvals/{id}", srv.GetApprovalHandler)
-	mux.HandleFunc("POST /api/v1/approvals/{id}/consume", srv.ConsumeApprovalHandler)
-	mux.HandleFunc("POST /api/v1/approvals/{id}/revoke", srv.RevokeApprovalHandler)
-	mux.HandleFunc("POST /api/v1/approvals/{id}/execute", srv.ExecuteApprovalHandler)
+	mux.HandleFunc("GET /api/v1/approvals/{id}", srv.authorize(srv.GetApprovalHandler, roleApprovals))
+	mux.HandleFunc("POST /api/v1/approvals/{id}/consume", srv.authorize(srv.ConsumeApprovalHandler, roleApprovals))
+	mux.HandleFunc("POST /api/v1/approvals/{id}/revoke", srv.authorize(srv.RevokeApprovalHandler, roleOperator))
+	mux.HandleFunc("POST /api/v1/approvals/{id}/execute", srv.authorize(srv.ExecuteApprovalHandler, roleOperator))
 
 	// 9. OpenAPI & Swagger files
 	mux.HandleFunc("GET /docs/openapi.yaml", serveDoc("openapi/reconciliation.yaml", "text/yaml; charset=utf-8"))
@@ -1106,7 +1190,7 @@ func (srv *Server) routes() http.Handler {
 	metrics := newHTTPMetrics()
 	mux.HandleFunc("GET /metrics", metrics.handler)
 
-	return srv.correlationMiddleware(corsMiddleware(metrics.middleware(problemFallback(mux))))
+	return srv.correlationMiddleware(securityHeaders(srv.corsMiddleware(metrics.middleware(problemFallback(mux)))))
 }
 
 // problemFallback turns ServeMux's plain-text 404 and 405 replies into RFC 9457 responses (GEN-06).
@@ -1122,11 +1206,11 @@ func problemFallback(mux *http.ServeMux) http.Handler {
 		switch probe.status {
 		case http.StatusNotFound:
 			writeProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found",
-				fmt.Sprintf("No route for %s", r.URL.Path))
+				"No route matches the request path")
 		case http.StatusMethodNotAllowed:
 			w.Header().Set("Allow", probe.header.Get("Allow"))
 			writeProblem(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed",
-				fmt.Sprintf("Method %s is not allowed for %s", r.Method, r.URL.Path))
+				"The method is not allowed for this path")
 		default:
 			mux.ServeHTTP(w, r)
 		}

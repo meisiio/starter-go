@@ -22,7 +22,7 @@ func casesServer(t *testing.T) (*Server, http.Handler) {
 	if err := srv.initDB(); err != nil {
 		t.Fatalf("initDB: %v", err)
 	}
-	return srv, srv.routes()
+	return srv, testAuth(srv, srv.routes())
 }
 
 func call(h http.Handler, method, path, key, body string) *httptest.ResponseRecorder {
@@ -79,7 +79,7 @@ func TestCaseProposalApprovedBySecondOperator(t *testing.T) {
 	if err := srv.db.QueryRow(`SELECT status FROM exceptions WHERE id = $1`, openSeedID).Scan(&status); err != nil || status != "UNDER_REVIEW" {
 		t.Fatalf("after proposing: status=%q err=%v", status, err)
 	}
-	wantStatus(t, call(h, "POST", base+"/approve", "", decision(" ALI ")), 403)
+	wantStatus(t, call(h, "POST", base+"/approve", "", decision("ali")), 403)
 	wantStatus(t, call(h, "POST", base+"/approve", "", decision("sara")), 200)
 
 	if err := srv.db.QueryRow(`SELECT status FROM exceptions WHERE id = $1`, openSeedID).Scan(&status); err != nil || status != "RESOLVED" {
@@ -137,7 +137,6 @@ func TestCaseProposalValidationAndNotFound(t *testing.T) {
 		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1.5,"currency":"IRR"},"reason":"x","operator_username":"a"}`,
 		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":-1,"currency":"IRR"},"reason":"x","operator_username":"a"}`,
 		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1,"currency":"IRR"},"reason":" ","operator_username":"a"}`,
-		`{"action_type":"LEDGER_REVERSAL","amount":{"amount":1,"currency":"IRR"},"reason":"x"}`,
 	} {
 		wantStatus(t, call(h, "POST", path, "", body), 400)
 	}
@@ -248,7 +247,8 @@ func TestReconciliationJobsListIsPaginated(t *testing.T) {
 }
 
 func TestUnknownRouteAndMethodReturnProblemDetails(t *testing.T) {
-	h := (&Server{}).routes()
+	srv := &Server{}
+	h := testAuth(srv, srv.routes())
 	for _, c := range []struct {
 		method, path string
 		status       int
@@ -267,7 +267,8 @@ func TestUnknownRouteAndMethodReturnProblemDetails(t *testing.T) {
 
 func TestDocsAreEmbedded(t *testing.T) {
 	t.Chdir(t.TempDir())
-	h := (&Server{}).routes()
+	srv := &Server{}
+	h := testAuth(srv, srv.routes())
 	for _, p := range []string{"/docs/openapi.yaml", "/docs/swagger.yaml", "/docs/swagger.json"} {
 		wantStatus(t, call(h, "GET", p, "", ""), 200)
 	}

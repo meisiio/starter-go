@@ -5,6 +5,9 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 export COMPOSE_PATH_SEPARATOR=:  # same separator on Windows, Linux and macOS
 export COMPOSE_FILE=${COMPOSE_FILE:-docker-compose.yml:docker-compose.perf.yml}
+# Session 12: the run is started by an operator. OPERATOR_TOKEN must match an entry of
+# RCN_OPERATORS with which the rcn container was started (scripts/new_operator_token.sh).
+: "${OPERATOR_TOKEN:?set OPERATOR_TOKEN}"
 name=${1:?usage: bash perf/s6-bench.sh <name> [limit_s] [runs]}
 limit=${2:-60}
 runs=${3:-3}
@@ -14,7 +17,7 @@ times=()
 for ((i = 1; i <= runs; i++)); do
   "${db[@]}" -q < perf/seed.sql >/dev/null
   out=$(bash perf/run.sh k6/run-duration.js -e NAME="$name" -e RUNS=1 -e LIMIT_S="$limit" \
-        -e BASE_URL=http://rcn:8086/api/v1 -e BODY=data/run-body.json)
+        -e BASE_URL=http://rcn:8086/api/v1 -e OPERATOR_TOKEN="$OPERATOR_TOKEN" -e BODY=data/run-body.json)
   echo "$out"
   got=$("${db[@]}" -At -c 'SELECT count(*) FROM exceptions' | tr -d '\r')
   [[ $got == "$expected" ]] || { echo "FAIL: $got exceptions, expected $expected"; exit 1; }

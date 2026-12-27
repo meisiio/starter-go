@@ -15,9 +15,14 @@ servers:
   - url: http://localhost:8086
     description: Local development environment
 
+# Session 12: every operation needs an identity unless it says `security: []`.
+security:
+  - operatorToken: []
+
 paths:
   /health:
     get:
+      security: []
       summary: Liveness health check
       description: Returns process health status (GEN-10). Does not verify external dependencies.
       operationId: getHealth
@@ -39,6 +44,7 @@ paths:
 
   /ready:
     get:
+      security: []
       summary: Readiness health check
       description: Returns readiness of dependencies such as PostgreSQL database connectivity (GEN-10).
       operationId: getReady
@@ -70,6 +76,10 @@ paths:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: Recent reconciliation runs
           content:
@@ -101,6 +111,12 @@ paths:
             schema:
               $ref: '#/components/schemas/CreateReconciliationRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '201':
           description: Reconciliation run created (COMPLETED or PARTIAL)
           content:
@@ -149,6 +165,10 @@ paths:
             type: string
             format: uuid
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: Reconciliation run found
           content:
@@ -170,6 +190,9 @@ paths:
 
   /api/v1/accounts/{id}/exceptions:
     get:
+      security:
+        - operatorToken: []
+        - exceptionsServiceKey: []
       summary: Get discrepancies and exceptions for an account
       description: >
         Returns all recorded financial discrepancies and exceptions associated with a specific bank account.
@@ -189,6 +212,10 @@ paths:
             format: uuid
             example: "0192a7d1-0001-7000-8000-00000000a001"
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: List of exceptions recorded for the account, newest first (plain array)
           content:
@@ -253,6 +280,10 @@ paths:
             type: string
             example: "eyJjcmVhdGVkX2F0IjoiMjAyNi0xMC0yNFQxMjoyMDowMFoiLCJpZCI6IjAxOTJhN2U0LTZiMWQtN2MzZS05YTQxLTJmNWQ4ZTBiN2MxMSJ9"
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: List of reconciliation exceptions
           content:
@@ -290,6 +321,10 @@ paths:
             format: uuid
             example: "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11"
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: Exception details
           content:
@@ -342,6 +377,12 @@ paths:
             schema:
               $ref: '#/components/schemas/ResolveExceptionRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '200':
           description: Exception resolution updated
           content:
@@ -396,6 +437,12 @@ paths:
             schema:
               $ref: '#/components/schemas/StartReviewRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '200':
           description: Success
           content:
@@ -439,6 +486,10 @@ paths:
             type: string
             format: uuid
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: Proposals, oldest first
           content:
@@ -479,6 +530,12 @@ paths:
             schema:
               $ref: '#/components/schemas/CreateCorrectionProposalRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '201':
           description: Success
           content:
@@ -520,6 +577,10 @@ paths:
             type: string
             format: uuid
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: The proposal
           content:
@@ -562,6 +623,10 @@ paths:
             schema:
               $ref: '#/components/schemas/DecideCorrectionProposalRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '413':
+          $ref: '#/components/responses/Error413'
         '200':
           description: Success
           content:
@@ -616,6 +681,12 @@ paths:
             schema:
               $ref: '#/components/schemas/DecideCorrectionProposalRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '200':
           description: Success
           content:
@@ -662,6 +733,8 @@ paths:
             type: string
             format: uuid
       responses:
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: The approval
           content:
@@ -721,6 +794,8 @@ paths:
             schema:
               $ref: '#/components/schemas/ConsumeApprovalRequest'
       responses:
+        '413':
+          $ref: '#/components/responses/Error413'
         '200':
           description: Consumed (or replay of the first successful answer)
           content:
@@ -787,6 +862,12 @@ paths:
             schema:
               $ref: '#/components/schemas/RevokeApprovalRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '200':
           description: Revoked
           content:
@@ -836,6 +917,12 @@ paths:
             type: string
             format: uuid
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '201':
           description: S2 answer (status and body are passed through)
           content:
@@ -885,6 +972,10 @@ paths:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: Recent reconciliation jobs
           content:
@@ -909,6 +1000,12 @@ paths:
             schema:
               $ref: '#/components/schemas/CreateReconciliationRequest'
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '413':
+          $ref: '#/components/responses/Error413'
         '201':
           description: Reconciliation job created and completed (or PARTIAL)
           content:
@@ -964,6 +1061,10 @@ paths:
             format: uuid
             example: "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11"
       responses:
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
         '200':
           description: Reconciliation job found
           content:
@@ -990,11 +1091,38 @@ paths:
                 $ref: '#/components/schemas/ProblemDetails'
 
 components:
+  responses:
+    Error401:
+      description: Missing or invalid credentials
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Error403:
+      description: Valid identity without the needed role
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Error413:
+      description: Request body larger than 1 MiB
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
   securitySchemes:
+    operatorToken:
+      type: http
+      scheme: bearer
+      description: Personal operator token; the operator name is taken from it
+    exceptionsServiceKey:
+      type: http
+      scheme: bearer
+      description: Service key of S1 (S1_TO_S6_EXCEPTIONS_KEY)
     serviceToken:
       type: http
       scheme: bearer
-      description: Static service token from the environment; scope approvals.consume for S2
+      description: Service key of S2 (S2_TO_S6_APPROVALS_KEY); scope approvals.consume
   parameters:
     XCorrelationID:
       name: X-Correlation-ID
@@ -1066,18 +1194,19 @@ components:
 
     StartReviewRequest:
       type: object
-      required: [operator_username]
       properties:
         operator_username:
           type: string
           maxLength: 100
+          deprecated: true
+          description: Ignored since session 12; the operator is taken from the token.
         version:
           type: integer
           minimum: 1
 
     CreateCorrectionProposalRequest:
       type: object
-      required: [action_type, amount, reason, operator_username]
+      required: [action_type, amount, reason]
       properties:
         action_type:
           type: string
@@ -1089,6 +1218,8 @@ components:
         operator_username:
           type: string
           maxLength: 100
+          deprecated: true
+          description: Ignored since session 12; the operator is taken from the token.
         entry_id:
           type: string
           format: uuid
@@ -1096,11 +1227,13 @@ components:
 
     DecideCorrectionProposalRequest:
       type: object
-      required: [operator_username, notes]
+      required: [notes]
       properties:
         operator_username:
           type: string
           maxLength: 100
+          deprecated: true
+          description: Ignored since session 12; the operator is taken from the token.
         notes:
           type: string
 
@@ -1237,11 +1370,13 @@ components:
 
     RevokeApprovalRequest:
       type: object
-      required: [operator_username, notes]
+      required: [notes]
       properties:
         operator_username:
           type: string
           maxLength: 100
+          deprecated: true
+          description: Ignored since session 12; the operator is taken from the token.
         notes:
           type: string
 
@@ -1456,7 +1591,6 @@ components:
       required:
         - action
         - notes
-        - operator_username
       properties:
         action:
           type: string
@@ -1468,6 +1602,8 @@ components:
         operator_username:
           type: string
           example: "financial_auditor_01"
+          deprecated: true
+          description: Ignored since session 12; the operator is taken from the token.
         version:
           type: integer
           minimum: 1
