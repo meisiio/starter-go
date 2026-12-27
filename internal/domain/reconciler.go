@@ -19,7 +19,7 @@ func TehranBusinessDates(from, to time.Time) []string {
 	day := time.Date(f.Year(), f.Month(), f.Day(), 0, 0, 0, 0, time.UTC)
 	last := time.Date(l.Year(), l.Month(), l.Day(), 0, 0, 0, 0, time.UTC)
 	var dates []string
-	for !day.After(last) && len(dates) <= MaxReconciliationDays {
+	for !day.After(last) && len(dates) <= MaxReconciliationDays+2 {
 		dates = append(dates, day.Format("2006-01-02"))
 		day = day.AddDate(0, 0, 1)
 	}
@@ -137,6 +137,22 @@ func isStale(createdAt time.Time, opts ReconcileOptions) bool {
 
 func isTransferEntry(entryType string) bool {
 	return entryType == "TRANSFER_INTERNAL" || entryType == "TRANSFER_EXTERNAL"
+}
+
+func inPrimaryWindow(eventTime, from, to time.Time) bool {
+	if from.IsZero() && to.IsZero() {
+		return true
+	}
+	if eventTime.IsZero() {
+		return true
+	}
+	if !from.IsZero() && eventTime.Before(from) {
+		return false
+	}
+	if !to.IsZero() && !eventTime.Before(to) {
+		return false
+	}
+	return true
 }
 
 func currencyOrIRR(cur string) string {
@@ -269,7 +285,20 @@ func ReconcileRecords(
 
 	suspect := make(map[string]bool)
 	deferred := make(map[string]bool)
+	countedExtra := make(map[string]bool)
 	seenDiscrepancies := make(map[string]bool)
+	markDeferred := func(ref string) {
+		if !deferred[ref] {
+			deferred[ref] = true
+			outcome.DeferredCount++
+		}
+	}
+	countExtra := func(ref string) {
+		if !countedExtra[ref] {
+			countedExtra[ref] = true
+			outcome.TotalChecked++
+		}
+	}
 	addDiscrepancy := func(d DetectedDiscrepancy) {
 		dedupKey := d.ReferenceID + "|" + d.DiscrepancyType
 		if seenDiscrepancies[dedupKey] {
@@ -280,10 +309,20 @@ func ReconcileRecords(
 		outcome.Discrepancies = append(outcome.Discrepancies, d)
 	}
 
-	// 1. Duplicate postings in S2.
+	// 1. Duplicate postings in S2 (report if any posting in the group is inside the primary window).
 	if s2OK {
 		for k, group := range postings {
 			if len(group) < 2 {
+				continue
+			}
+			inWin := false
+			for _, e := range group {
+				if inPrimaryWindow(e.PostedAt, opts.FromTime, opts.ToTime) {
+					inWin = true
+					break
+				}
+			}
+			if !inWin {
 				continue
 			}
 			suspect[k.ref] = true
@@ -312,14 +351,22 @@ func ReconcileRecords(
 	}
 
 	// 2. S2 vs S3 cross-checks.
+	// Lookup maps hold all padded rows; only records inside the primary window are evaluated/counted.
 	if s2OK && s3OK {
 		for ref, entry := range ledgerByRef {
+			if !inPrimaryWindow(entry.PostedAt, opts.FromTime, opts.ToTime) {
+				continue
+			}
 			tr, inS3 := scopedTransfers[ref]
 			if !inS3 {
 				if _, existsUnscoped := transferByRef[ref]; existsUnscoped {
 					continue
 				}
 				if reversedRefs[ref] {
+					continue
+				}
+				if isWithinGrace(entry.PostedAt, opts) {
+					markDeferred(ref)
 					continue
 				}
 				suspect[ref] = true
@@ -376,8 +423,7 @@ func ReconcileRecords(
 				}
 			case statusPending:
 				if isWithinGrace(entry.PostedAt, opts) {
-					deferred[ref] = true
-					outcome.DeferredCount++
+					markDeferred(ref)
 				} else {
 					suspect[ref] = true
 					addDiscrepancy(DetectedDiscrepancy{
@@ -415,7 +461,15 @@ func ReconcileRecords(
 			}
 			switch classifyS3Status(tr.Status) {
 			case statusSettled:
-				outcome.TotalChecked++
+				if !inPrimaryWindow(tr.CreatedAt, opts.FromTime, opts.ToTime) {
+					continue
+				}
+				if isWithinGrace(tr.CreatedAt, opts) {
+					markDeferred(ref)
+					countExtra(ref)
+					continue
+				}
+				countExtra(ref)
 				suspect[ref] = true
 				addDiscrepancy(DetectedDiscrepancy{
 					AccountID:        OptionalUUID(tr.SourceAccountID),
@@ -428,7 +482,10 @@ func ReconcileRecords(
 					Description:      fmt.Sprintf("Transfer %s is %s in S3 payment (%d IRR) but missing in S2 ledger", ref, tr.Status, tr.Amount.Amount),
 				})
 			case statusUnknown:
-				outcome.TotalChecked++
+				if !inPrimaryWindow(tr.CreatedAt, opts.FromTime, opts.ToTime) {
+					continue
+				}
+				countExtra(ref)
 				suspect[ref] = true
 				addDiscrepancy(DetectedDiscrepancy{
 					AccountID:        OptionalUUID(tr.SourceAccountID),
@@ -441,8 +498,9 @@ func ReconcileRecords(
 					Description:      fmt.Sprintf("Transfer %s has unknown status %q in S3 payment and is missing in S2 ledger", ref, tr.Status),
 				})
 			case statusPending:
+				// Evaluated across the full lookback so transfers created before fromTime that later go stale are caught.
 				if isStale(tr.CreatedAt, opts) {
-					outcome.TotalChecked++
+					countExtra(ref)
 					suspect[ref] = true
 					addDiscrepancy(DetectedDiscrepancy{
 						AccountID:        OptionalUUID(tr.SourceAccountID),
@@ -462,12 +520,14 @@ func ReconcileRecords(
 	// 3. S2 vs S5 cross-checks (skipped when scope is INTERNAL).
 	if s2OK && s5OK && settlement != nil && scope != ScopeInternal {
 		for ref, entry := range ledgerByRef {
+			if !inPrimaryWindow(entry.PostedAt, opts.FromTime, opts.ToTime) {
+				continue
+			}
 			stlTx, inS5 := stlByRef[ref]
 			if !inS5 {
 				if entry.EntryType == "TRANSFER_EXTERNAL" && !reversedRefs[ref] {
 					if isWithinGrace(entry.PostedAt, opts) {
-						deferred[ref] = true
-						outcome.DeferredCount++
+						markDeferred(ref)
 						continue
 					}
 					suspect[ref] = true
@@ -525,8 +585,7 @@ func ReconcileRecords(
 				}
 			case statusPending:
 				if isWithinGrace(entry.PostedAt, opts) {
-					deferred[ref] = true
-					outcome.DeferredCount++
+					markDeferred(ref)
 				} else {
 					suspect[ref] = true
 					addDiscrepancy(DetectedDiscrepancy{
@@ -562,9 +621,17 @@ func ReconcileRecords(
 			if _, inS2 := ledgerByRef[ref]; inS2 {
 				continue
 			}
+			if !inPrimaryWindow(stlTx.SettledAt, opts.FromTime, opts.ToTime) {
+				continue
+			}
 			switch classifyS5Status(stlTx.Status) {
 			case statusSettled:
-				outcome.TotalChecked++
+				if isWithinGrace(stlTx.SettledAt, opts) {
+					markDeferred(ref)
+					countExtra(ref)
+					continue
+				}
+				countExtra(ref)
 				suspect[ref] = true
 				addDiscrepancy(DetectedDiscrepancy{
 					AccountID:        OptionalUUID(stlTx.AccountID),
@@ -577,7 +644,7 @@ func ReconcileRecords(
 					Description:      fmt.Sprintf("Settlement transaction %s (%d IRR) is %s in S5 but missing in S2 ledger", ref, stlTx.Amount.Amount, stlTx.Status),
 				})
 			case statusUnknown:
-				outcome.TotalChecked++
+				countExtra(ref)
 				suspect[ref] = true
 				addDiscrepancy(DetectedDiscrepancy{
 					AccountID:        OptionalUUID(stlTx.AccountID),
@@ -593,9 +660,12 @@ func ReconcileRecords(
 		}
 	}
 
-	// 4. Final counts: only transfers checked across all required healthy sources, neither suspect nor deferred, match.
+	// 4. Final counts: only primary-window transfers checked across all required healthy sources, neither suspect nor deferred, match.
 	if s2OK {
 		for ref, entry := range ledgerByRef {
+			if !inPrimaryWindow(entry.PostedAt, opts.FromTime, opts.ToTime) {
+				continue
+			}
 			if entry.EntryType == "TRANSFER_EXTERNAL" && scope != ScopeInternal && !s5OK {
 				continue // cannot verify external transfer without S5
 			}

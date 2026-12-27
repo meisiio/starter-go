@@ -61,6 +61,7 @@ type ResolveExceptionRequest struct {
 	Notes            string `json:"notes"`
 	OperatorUsername string `json:"operator_username"`
 	Version          *int   `json:"version,omitempty"`
+	PostingReference string `json:"posting_reference,omitempty"`
 }
 
 // ValidExceptionStatuses lists all accepted ?status= query values.
@@ -254,6 +255,27 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Version", "version must be a positive integer")
 		return
 	}
+	postingRef := strings.TrimSpace(req.PostingReference)
+	if len([]rune(postingRef)) > 128 || strings.ContainsRune(postingRef, 0) {
+		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Posting Reference",
+			"posting_reference must be at most 128 characters and contain no NUL character")
+		return
+	}
+	// Verify posting_reference against S2 before opening the DB transaction.
+	if targetStatus == "RESOLVED" && postingRef != "" && s.S2Client != nil {
+		if entryUUID, err := uuid.Parse(postingRef); err == nil {
+			if _, err := s.S2Client.FetchJournalEntry(r.Context(), entryUUID.String()); err != nil {
+				var pe *clients.S2ProblemError
+				if errors.As(err, &pe) && pe.StatusCode == http.StatusNotFound {
+					WriteProblem(w, r, http.StatusConflict, "CONFLICT", "Posting Entry Not Found",
+						fmt.Sprintf("Ledger entry %s does not exist in S2", entryUUID.String()))
+					return
+				}
+				writeUpstreamError(w, r, s.serviceName(), "S2-LDG", err)
+				return
+			}
+		}
+	}
 	s.runIdempotent(w, r, "PATCH /api/v1/exceptions/"+id+"/resolve", raw, http.StatusOK,
 		func(ctx context.Context, tx *sql.Tx) (any, error) {
 			if _, err := lockOpenException(ctx, tx, id, req.Version); err != nil {
@@ -279,7 +301,43 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 				return nil, conflictError("Reversal Approval Outstanding",
 					fmt.Sprintf("Exception %s has an unexpired reversal approval. Revoke it or wait until it is consumed or expires.", id))
 			}
-			return updateExceptionTx(ctx, tx, id, targetStatus, &req.Notes, &req.OperatorUsername)
+			if targetStatus == "RESOLVED" {
+				var unexecutedReversal bool
+				if err := tx.QueryRowContext(ctx, `
+					SELECT EXISTS(
+						SELECT 1 FROM correction_proposals cp
+						WHERE cp.exception_id = $1 AND cp.action_type = 'LEDGER_REVERSAL' AND cp.status = 'APPROVED'
+						  AND NOT EXISTS (
+							SELECT 1 FROM reversal_approvals ra
+							WHERE ra.proposal_id = cp.id AND ra.status = 'CONSUMED'
+						  )
+					)
+				`, id).Scan(&unexecutedReversal); err != nil {
+					return nil, err
+				}
+				if unexecutedReversal {
+					return nil, conflictError("Reversal Not Executed",
+						fmt.Sprintf("Exception %s has an approved LEDGER_REVERSAL that has not been executed in S2. Execute it or dismiss the case instead.", id))
+				}
+				var approvedAdjustment bool
+				if err := tx.QueryRowContext(ctx, `
+					SELECT EXISTS(
+						SELECT 1 FROM correction_proposals
+						WHERE exception_id = $1 AND action_type = 'LEDGER_ADJUSTMENT' AND status = 'APPROVED'
+					)
+				`, id).Scan(&approvedAdjustment); err != nil {
+					return nil, err
+				}
+				if approvedAdjustment && postingRef == "" {
+					return nil, conflictError("Posting Reference Required",
+						fmt.Sprintf("Exception %s has an approved LEDGER_ADJUSTMENT. Provide posting_reference confirming the posted ledger entry before closing.", id))
+				}
+			}
+			notes := req.Notes
+			if postingRef != "" {
+				notes = strings.TrimSpace(notes) + " [posting_reference=" + postingRef + "]"
+			}
+			return updateExceptionTx(ctx, tx, id, targetStatus, &notes, &req.OperatorUsername)
 		})
 }
 

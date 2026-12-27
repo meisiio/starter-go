@@ -138,24 +138,59 @@ func absInt64(v int64) int64 {
 	return v
 }
 
-// validateProposalAmount enforces that proposed correction amounts match the exception discrepancy.
-func validateProposalAmount(actionType string, amount, expectedAmt, actualAmt, diffAmt int64) error {
-	absDiff := absInt64(diffAmt)
+// validateProposalAmount enforces strict single-entry full reversal amounts and exact adjustment amounts.
+func validateProposalAmount(discrepancyType, actionType string, amount, expectedAmt, actualAmt, diffAmt int64, explicitEntryID *string) error {
 	if actionType == "LEDGER_REVERSAL" {
-		if (absDiff > 0 && amount == absDiff) ||
-			(expectedAmt > 0 && amount == expectedAmt) ||
-			(actualAmt > 0 && amount == actualAmt) {
-			return nil
-		}
-		return &APIError{
-			Status: http.StatusBadRequest,
-			Code:   "VALIDATION_ERROR",
-			Title:  "Invalid Proposal Amount",
-			Detail: fmt.Sprintf("proposal amount %d IRR does not match discrepancy amounts (diff=%d, expected=%d, actual=%d)",
-				amount, absDiff, expectedAmt, actualAmt),
+		switch discrepancyType {
+		case "AMOUNT_MISMATCH", "MISSING_IN_SETTLEMENT", "MISSING_IN_PAYMENT", "DUPLICATE_ENTRY":
+			if expectedAmt > 0 && amount == expectedAmt {
+				return nil
+			}
+			return &APIError{
+				Status: http.StatusBadRequest,
+				Code:   "VALIDATION_ERROR",
+				Title:  "Invalid Proposal Amount",
+				Detail: fmt.Sprintf("LEDGER_REVERSAL for %s must equal the single ledger entry amount (%d IRR), got %d IRR",
+					discrepancyType, expectedAmt, amount),
+			}
+		case "STATUS_CONFLICT":
+			want := expectedAmt
+			if want <= 0 {
+				want = actualAmt
+			}
+			if want > 0 && amount == want {
+				return nil
+			}
+			return &APIError{
+				Status: http.StatusBadRequest,
+				Code:   "VALIDATION_ERROR",
+				Title:  "Invalid Proposal Amount",
+				Detail: fmt.Sprintf("LEDGER_REVERSAL for STATUS_CONFLICT must equal the ledger entry amount (%d IRR), got %d IRR",
+					want, amount),
+			}
+		case "MISSING_IN_LEDGER", "STALE_TRANSFER":
+			if explicitEntryID != nil && *explicitEntryID != "" && amount > 0 {
+				return nil
+			}
+			return &APIError{
+				Status: http.StatusBadRequest,
+				Code:   "VALIDATION_ERROR",
+				Title:  "Invalid Proposal Amount",
+				Detail: fmt.Sprintf("LEDGER_REVERSAL for %s requires an explicit entry_id and positive amount", discrepancyType),
+			}
+		default:
+			if expectedAmt > 0 && amount == expectedAmt {
+				return nil
+			}
+			return &APIError{
+				Status: http.StatusBadRequest,
+				Code:   "VALIDATION_ERROR",
+				Title:  "Invalid Proposal Amount",
+				Detail: fmt.Sprintf("LEDGER_REVERSAL amount %d IRR does not match ledger entry amount %d IRR", amount, expectedAmt),
+			}
 		}
 	}
-	want := absDiff
+	want := absInt64(diffAmt)
 	if want == 0 {
 		if expectedAmt > 0 {
 			want = expectedAmt
@@ -291,15 +326,16 @@ func (s *Server) CreateProposalHandler(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return nil, err
 			}
+			var discType string
 			var expectedAmt, actualAmt, diffAmt int64
 			var excEntryID sql.NullString
 			if err := tx.QueryRowContext(ctx, `
-				SELECT expected_amount, actual_amount, difference_amount, entry_id::text
+				SELECT discrepancy_type, expected_amount, actual_amount, difference_amount, entry_id::text
 				FROM exceptions WHERE id = $1
-			`, id).Scan(&expectedAmt, &actualAmt, &diffAmt, &excEntryID); err != nil {
+			`, id).Scan(&discType, &expectedAmt, &actualAmt, &diffAmt, &excEntryID); err != nil {
 				return nil, err
 			}
-			if err := validateProposalAmount(req.ActionType, req.Amount.Amount, expectedAmt, actualAmt, diffAmt); err != nil {
+			if err := validateProposalAmount(discType, req.ActionType, req.Amount.Amount, expectedAmt, actualAmt, diffAmt, req.EntryID); err != nil {
 				return nil, err
 			}
 			entryID := req.EntryID

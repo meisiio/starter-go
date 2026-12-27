@@ -693,6 +693,11 @@ export interface components {
              * @example 1
              */
             version?: number;
+            /**
+             * @description Optional ledger entry UUID or external posting reference confirming the correction was posted. Required when resolving an exception that has an approved LEDGER_ADJUSTMENT proposal.
+             * @example 0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c99
+             */
+            posting_reference?: string;
         };
         /** @description Monetary amount in Rials (GEN-03 standard) */
         Money: {

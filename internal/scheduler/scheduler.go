@@ -12,6 +12,8 @@ import (
 // NightlyLockID prevents duplicate nightly runs when multiple replicas share a database.
 const NightlyLockID int64 = 60122026
 
+const defaultPartialRetryCooldown = 15 * time.Minute
+
 // RunFunc executes one reconciliation run for the given UTC window and scope.
 type RunFunc func(ctx context.Context, cid string, fromTime, toTime time.Time, scope string) error
 
@@ -56,6 +58,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 			}
 			yesterday := local.AddDate(0, 0, -1)
 			date := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, s.loc)
+			if s.recentPartialExists(ctx, date) {
+				continue
+			}
 			if _, err := s.RunForDate(ctx, date); err != nil {
 				logging.LogJSON("WARN", s.serviceName, "", "nightly reconciliation failed", map[string]any{
 					"business_date": date.Format("2006-01-02"),
@@ -66,8 +71,30 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}
 }
 
-// RunForDate executes reconciliation for one Asia/Tehran business date if not already completed.
-// Returns true if a run was executed, false if skipped because another replica locked it or it already ran.
+func (s *Scheduler) recentPartialExists(ctx context.Context, businessDate time.Time) bool {
+	if s.db == nil {
+		return false
+	}
+	local := businessDate.In(s.loc)
+	dayStart := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, s.loc)
+	dayEnd := dayStart.AddDate(0, 0, 1)
+	var recent bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM reconciliation_jobs
+			WHERE scope = 'ALL'
+			  AND status = 'PARTIAL'
+			  AND from_time <= $1
+			  AND to_time >= $2
+			  AND COALESCE(completed_at, started_at) > $3
+		)
+	`, dayStart.UTC(), dayEnd.UTC(), time.Now().UTC().Add(-defaultPartialRetryCooldown)).Scan(&recent)
+	return err == nil && recent
+}
+
+// RunForDate executes reconciliation for one Asia/Tehran business date if a full-day COMPLETED run does not exist.
+// Partial runs or shorter manual runs do not cancel the nightly full-day run.
+// Returns true if a run was executed, false if skipped because another replica locked it or it already completed.
 func (s *Scheduler) RunForDate(ctx context.Context, businessDate time.Time) (bool, error) {
 	if s.db == nil || s.runFn == nil {
 		return false, nil
@@ -96,9 +123,12 @@ func (s *Scheduler) RunForDate(ctx context.Context, businessDate time.Time) (boo
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM reconciliation_jobs
-			WHERE business_date = $1::date AND scope = 'ALL' AND status IN ('COMPLETED', 'PARTIAL')
+			WHERE scope = 'ALL'
+			  AND status = 'COMPLETED'
+			  AND from_time <= $1
+			  AND to_time >= $2
 		)
-	`, dateStr).Scan(&exists); err != nil {
+	`, dayStart.UTC(), dayEnd.UTC()).Scan(&exists); err != nil {
 		return false, err
 	}
 	if exists {

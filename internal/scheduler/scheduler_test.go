@@ -73,3 +73,48 @@ func TestNightlySchedulerRunsOncePerTehranDay(t *testing.T) {
 		t.Fatalf("second RunForDate must skip: ran=%v runs=%d err=%v", ran2, runs.Load(), err)
 	}
 }
+
+func TestNightlySchedulerNotCancelledByShortManualOrPartialRun(t *testing.T) {
+	db := isolatedDB(t)
+	day := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	loc, err := time.LoadLocation("Asia/Tehran")
+	if err != nil {
+		loc = time.FixedZone("Asia/Tehran", 3*3600+1800)
+	}
+	dayStart := time.Date(2026, 12, 26, 0, 0, 0, 0, loc)
+	dayEnd := dayStart.AddDate(0, 0, 1)
+
+	// 1-hour manual COMPLETED run must NOT cancel the nightly full-day run.
+	if _, err := db.Exec(`
+		INSERT INTO reconciliation_jobs (id, business_date, status, scope, from_time, to_time)
+		VALUES ($1, '2026-12-26', 'COMPLETED', 'ALL', $2, $3)
+	`, uuid.NewString(), dayStart.UTC(), dayStart.Add(time.Hour).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// A full-day PARTIAL run must ALSO NOT prevent retrying.
+	if _, err := db.Exec(`
+		INSERT INTO reconciliation_jobs (id, business_date, status, scope, from_time, to_time, completed_at)
+		VALUES ($1, '2026-12-26', 'PARTIAL', 'ALL', $2, $3, NOW() - INTERVAL '20 minutes')
+	`, uuid.NewString(), dayStart.UTC(), dayEnd.UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	var runs atomic.Int32
+	s := New(db, "S6-RCN", 0, 15, func(ctx context.Context, cid string, from, to time.Time, scope string) error {
+		runs.Add(1)
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO reconciliation_jobs (id, business_date, status, scope, from_time, to_time)
+			VALUES ($1, '2026-12-26', 'COMPLETED', 'ALL', $2, $3)
+		`, uuid.NewString(), from, to)
+		return err
+	})
+	ran, err := s.RunForDate(context.Background(), day)
+	if err != nil || !ran || runs.Load() != 1 {
+		t.Fatalf("expected nightly run after short manual + PARTIAL runs: ran=%v runs=%d err=%v", ran, runs.Load(), err)
+	}
+	// Now that full-day COMPLETED exists, a second call skips.
+	ran2, err := s.RunForDate(context.Background(), day)
+	if err != nil || ran2 || runs.Load() != 1 {
+		t.Fatalf("expected skip after full-day COMPLETED: ran=%v runs=%d err=%v", ran2, runs.Load(), err)
+	}
+}

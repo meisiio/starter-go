@@ -65,8 +65,8 @@ func TestMigrationsFreshDBHasNoSeedDataAndIsIdempotent(t *testing.T) {
 		}
 	}
 	var migCount int
-	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil || migCount != 5 {
-		t.Fatalf("schema_migrations count = %d err=%v, want 5", migCount, err)
+	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil || migCount != 6 {
+		t.Fatalf("schema_migrations count = %d err=%v, want 6", migCount, err)
 	}
 	// Re-running is a no-op.
 	if err := Run(ctx, db); err != nil {
@@ -129,5 +129,53 @@ func TestMigration002PreservesResolvedHistoryInArchive(t *testing.T) {
 	var archived int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM exceptions_dedup_archive WHERE id = $1 AND kept_exception_id = $2`, openID, resID).Scan(&archived); err != nil || archived != 1 {
 		t.Fatalf("expected open duplicate archived, count=%d err=%v", archived, err)
+	}
+}
+
+func TestMigration006CleansLegacyDemoSeedData(t *testing.T) {
+	db := isolatedDB(t)
+	ctx := context.Background()
+	if err := Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	realAcct := uuid.NewString()
+	realExc := uuid.NewString()
+	if _, err := db.Exec(`
+		INSERT INTO bank_accounts (account_id, account_number, iban) VALUES
+		('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'AC-DEMO-1', 'IR120120000000000000000001'),
+		('b1ffcd00-0d1c-4fe9-cc7e-7cc0ce491b22', 'AC-DEMO-2', 'IR120120000000000000000002'),
+		($1, 'AC-REAL-1', 'IR120120000000000000000099')
+	`, realAcct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO reconciliation_jobs (id, business_date, status, scope) VALUES
+		('0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11', '2026-10-31', 'COMPLETED', 'ALL')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO exceptions (id, job_id, account_id, reference_id, discrepancy_type, expected_amount, actual_amount, difference_amount, status) VALUES
+		('e1111111-1111-1111-1111-111111111111', '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'f1111111-1111-1111-1111-111111111111', 'AMOUNT_MISMATCH', 25000000, 24500000, 500000, 'OPEN'),
+		('e2222222-2222-2222-2222-222222222222', '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'f2222222-2222-2222-2222-222222222222', 'MISSING_IN_SETTLEMENT', 10000000, 0, 10000000, 'UNDER_REVIEW'),
+		($1, NULL, $2, $3, 'AMOUNT_MISMATCH', 1000, 900, 100, 'OPEN')
+	`, realExc, realAcct, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE version = 6`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, tbl := range []string{"bank_accounts", "exceptions"} {
+		var n int
+		if err := db.QueryRow("SELECT COUNT(*) FROM " + tbl).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("%s count after migration 006 = %d err=%v, want 1 (only real row)", tbl, n, err)
+		}
+	}
+	var jobs int
+	if err := db.QueryRow("SELECT COUNT(*) FROM reconciliation_jobs").Scan(&jobs); err != nil || jobs != 0 {
+		t.Fatalf("reconciliation_jobs count after migration 006 = %d err=%v, want 0", jobs, err)
 	}
 }

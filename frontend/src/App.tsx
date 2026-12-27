@@ -57,6 +57,7 @@ export default function App() {
   const [workflowException, setWorkflowException] = useState<ExceptionItem | null>(null);
   const [resolveAction, setResolveAction] = useState<'RESOLVED' | 'DISMISSED'>('RESOLVED');
   const [resolveNotes, setResolveNotes] = useState('');
+  const [resolvePostingRef, setResolvePostingRef] = useState('');
   const [resolving, setResolving] = useState(false);
   const [resolveProblem, setResolveProblem] = useState<Problem | null>(null);
   const [resolveSuccess, setResolveSuccess] = useState<string | null>(null);
@@ -251,10 +252,17 @@ export default function App() {
     setResolveProblem(null);
     setResolveSuccess(null);
     try {
+      const resolveBody: {
+        action: 'RESOLVED' | 'DISMISSED';
+        notes: string;
+        version: number;
+        posting_reference?: string;
+      } = { action: resolveAction, notes: resolveNotes.trim(), version: selectedException.version ?? 1 };
+      if (resolvePostingRef.trim()) resolveBody.posting_reference = resolvePostingRef.trim();
       const { data, error, response } = await api.PATCH('/api/v1/exceptions/{id}/resolve', {
         headers: authHeaders(),
         params: { path: { id: selectedException.id } },
-        body: { action: resolveAction, notes: resolveNotes.trim(), version: selectedException.version ?? 1 },
+        body: resolveBody,
       });
       if (response.status === 409) {
         const prob = error as Problem | undefined;
@@ -478,6 +486,10 @@ export default function App() {
                     <span>Resolution Notes</span>
                     <input type="text" aria-label="Resolution Notes" placeholder="Enter resolution explanation..." value={resolveNotes} onChange={(e) => setResolveNotes(e.target.value)} disabled={resolving} required />
                   </label>
+                  <label className="form-field">
+                    <span>Posting Reference (required for approved adjustment)</span>
+                    <input type="text" aria-label="Posting Reference" placeholder="S2 journal entry UUID (optional)" value={resolvePostingRef} onChange={(e) => setResolvePostingRef(e.target.value)} disabled={resolving} />
+                  </label>
                 </div>
                 <div className="form-actions" style={{ justifyContent: 'flex-end' }}>
                   <button type="submit" id="btn-submit-resolution" className="btn-primary" disabled={resolving}>
@@ -510,6 +522,7 @@ export default function App() {
                 setSelectedException(item);
                 setResolveAction('RESOLVED');
                 setResolveNotes('');
+                setResolvePostingRef('');
                 setResolveProblem(null);
                 setResolveSuccess(null);
               }}

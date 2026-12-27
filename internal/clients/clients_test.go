@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestContractS2RealShapeAndAuth(t *testing.T) {
+func TestContractFixtureS2RealShapeAndAuth(t *testing.T) {
 	const token = "s2-read-token-example-value"
 	const revToken = "s2-rev-token-example-value"
 	var sawEntriesAuth, sawEntryAuth, sawTBAuth, sawRevAuth string
@@ -86,7 +86,7 @@ func TestContractS2RealShapeAndAuth(t *testing.T) {
 	}
 }
 
-func TestContractS3RealShapeAndAuth(t *testing.T) {
+func TestContractFixtureS3RealShapeAndAuth(t *testing.T) {
 	const token = "s3-neighbor-token-example"
 	var sawAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -121,7 +121,7 @@ func TestContractS3RealShapeAndAuth(t *testing.T) {
 	}
 }
 
-func TestContractS5RealShape(t *testing.T) {
+func TestContractFixtureS5RealShape(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"report_id":     "rep-1",

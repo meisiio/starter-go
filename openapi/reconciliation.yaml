@@ -1625,6 +1625,13 @@ components:
           minimum: 1
           description: Optional optimistic lock version previously read from GET /api/v1/exceptions
           example: 1
+        posting_reference:
+          type: string
+          maxLength: 128
+          description: >
+            Optional ledger entry UUID or external posting reference confirming the correction was posted.
+            Required when resolving an exception that has an approved LEDGER_ADJUSTMENT proposal.
+          example: "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c99"
 
     Money:
       type: object

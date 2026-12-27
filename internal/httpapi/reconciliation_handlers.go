@@ -101,9 +101,15 @@ func (s *Server) ExecuteReconciliationRun(
 
 	now := time.Now().UTC()
 	grace := s.gracePeriod()
-	reportDates := domain.TehranBusinessDates(fromTime, toTime.Add(grace))
-	if len(reportDates) > domain.MaxReconciliationDays {
-		reportDates = reportDates[:domain.MaxReconciliationDays]
+	s3Lookback := grace
+	if stale := s.staleThreshold(); stale > s3Lookback {
+		s3Lookback = stale
+	}
+	s2From, s2To := fromTime.Add(-grace), toTime.Add(grace)
+	s3From, s3To := fromTime.Add(-s3Lookback), toTime.Add(grace)
+	reportDates := domain.TehranBusinessDates(fromTime.Add(-grace), toTime.Add(grace))
+	if len(reportDates) > domain.MaxReconciliationDays+2 {
+		reportDates = reportDates[:domain.MaxReconciliationDays+2]
 	}
 	businessDate := domain.TehranBusinessDates(fromTime, toTime)[0]
 
@@ -123,14 +129,14 @@ func (s *Server) ExecuteReconciliationRun(
 	if s.S2Client != nil {
 		wg.Go(func() {
 			start := time.Now()
-			entries, s2Err = s.S2Client.FetchAllJournalEntries(ctx, clients.JournalEntryQuery{From: &fromTime, To: &toTime, Limit: 200})
+			entries, s2Err = s.S2Client.FetchAllJournalEntries(ctx, clients.JournalEntryQuery{From: &s2From, To: &s2To, Limit: 200})
 			s2Took = time.Since(start)
 		})
 	}
 	if s.S3Client != nil {
 		wg.Go(func() {
 			start := time.Now()
-			transfers, s3Err = s.S3Client.FetchAllTransfers(ctx, clients.TransferQuery{From: &fromTime, To: &toTime, Limit: 200})
+			transfers, s3Err = s.S3Client.FetchAllTransfers(ctx, clients.TransferQuery{From: &s3From, To: &s3To, Limit: 200})
 			s3Took = time.Since(start)
 		})
 	}
@@ -198,10 +204,14 @@ func (s *Server) ExecuteReconciliationRun(
 				posted[*e.ReferenceID] = true
 			}
 		}
-		windowEnd := toTime.Add(grace)
+		windowStart, windowEnd := fromTime.Add(-grace), toTime.Add(grace)
 		kept := settlement.Transactions[:0]
 		for _, t := range settlement.Transactions {
-			if posted[t.TransferID] || !outsideWindow(t.SettledAt, fromTime, windowEnd) {
+			ref := t.TransferID
+			if ref == "" {
+				ref = t.TransactionReference
+			}
+			if posted[ref] || !outsideWindow(t.SettledAt, windowStart, windowEnd) {
 				kept = append(kept, t)
 			}
 		}
