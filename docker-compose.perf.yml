@@ -15,6 +15,7 @@ services:
       S3_PAYMENT_BASE_URL: http://neighbours:9000
       S5_SETTLEMENT_BASE_URL: http://neighbours:9000
       PPROF_ADDR: 0.0.0.0:6060
+      NIGHTLY_RECONCILIATION_ENABLED: "false"
     ports:
       - "127.0.0.1:6060:6060"
     depends_on:

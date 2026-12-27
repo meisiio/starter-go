@@ -385,7 +385,7 @@ export interface components {
             /** Format: uuid */
             reference_id: string;
             /** @enum {string} */
-            discrepancy_type: "AMOUNT_MISMATCH" | "MISSING_IN_LEDGER" | "MISSING_IN_SETTLEMENT" | "STATUS_CONFLICT" | "DUPLICATE_ENTRY";
+            discrepancy_type: "AMOUNT_MISMATCH" | "MISSING_IN_LEDGER" | "MISSING_IN_SETTLEMENT" | "MISSING_IN_PAYMENT" | "STATUS_CONFLICT" | "DUPLICATE_ENTRY" | "STALE_TRANSFER";
             /** Format: int64 */
             expected_amount: number;
             /** Format: int64 */
@@ -570,6 +570,11 @@ export interface components {
              */
             status: "PENDING" | "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED";
             /**
+             * @example ALL
+             * @enum {string}
+             */
+            scope?: "ALL" | "SATNA" | "PAYA" | "INTERNAL";
+            /**
              * Format: date-time
              * @example 2026-10-24T00:00:00Z
              */
@@ -614,17 +619,23 @@ export interface components {
             job_id?: string | null;
             /**
              * Format: uuid
-             * @description Bank account UUID associated with this discrepancy (consumed by S1)
+             * @description Bank account UUID associated with this discrepancy (null when unknown)
              * @example 0192a7d1-0001-7000-8000-00000000a001
              */
-            account_id: string;
+            account_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Ledger journal entry UUID associated with this discrepancy (when known)
+             * @example 0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11
+             */
+            entry_id?: string | null;
             /** @example TX-20261025-998811 */
             transaction_reference?: string;
             /**
              * @example AMOUNT_MISMATCH
              * @enum {string}
              */
-            type: "AMOUNT_MISMATCH" | "MISSING_IN_LEDGER" | "MISSING_IN_GATEWAY" | "DUPLICATE_ENTRY" | "STATUS_MISMATCH";
+            type: "AMOUNT_MISMATCH" | "MISSING_IN_LEDGER" | "MISSING_IN_GATEWAY" | "MISSING_IN_PAYMENT" | "DUPLICATE_ENTRY" | "STATUS_MISMATCH" | "STALE_TRANSFER";
             /**
              * @example OPEN
              * @enum {string}
@@ -657,6 +668,11 @@ export interface components {
              * @example eyJjcmVhdGVkX2F0IjoiMjAyNi0xMC0yNFQxMjoyMDowMFoiLCJpZCI6IjAxOTJhN2U0LTZiMWQtN2MzZS05YTQxLTJmNWQ4ZTBiN2MxMSJ9
              */
             next_cursor?: string | null;
+            /**
+             * @description Total number of active (OPEN or UNDER_REVIEW) exceptions across all pages
+             * @example 2
+             */
+            open_count: number;
         };
         ResolveExceptionRequest: {
             /**
@@ -677,6 +693,11 @@ export interface components {
              * @example 1
              */
             version?: number;
+            /**
+             * @description Optional ledger entry UUID or external posting reference confirming the correction was posted. Required when resolving an exception that has an approved LEDGER_ADJUSTMENT proposal.
+             * @example 0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c99
+             */
+            posting_reference?: string;
         };
         /** @description Monetary amount in Rials (GEN-03 standard) */
         Money: {

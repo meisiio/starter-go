@@ -14,7 +14,7 @@
 
 همه در `security_test.go`: `TestAttackNoOrUnknownCredentialIs401`، `TestAttackForgedJWTIsRejected`، `TestAttackServiceKeyOnOperatorEndpointIs403`، `TestAttackOnlyS2MayConsumeAnApproval`، `TestAttackBOLAConsumeApprovalForAnotherObject`، `TestAttackSpoofedOperatorNameCannotSelfApprove`، `TestAttackOperatorNameInBodyIsIgnored`، `TestAttackMassAssignmentOnProposalIsIgnored`، `TestAttackInvalidAmountIs400`، `TestAttackMalformedInputIs400`، `TestAttackOversizedBodyIs413`، `TestAttackErrorsDoNotEchoInput`، `TestAttackReusedIdempotencyKeyByAnotherOperator`، `TestAttackCORSFromUnknownOriginGetsNoHeader`، `TestAttackHostileCorrelationIDIsReplaced`، `TestAttackUnconfiguredOrAmbiguousCredentialsFailClosed`.
 
-لینک اجرای سبز CI: <لینک اجرای CI را اینجا بگذارید>
+لینک اجرای سبز CI: https://github.com/meisiio/starter-go/actions/runs/52092422499 (security: https://github.com/meisiio/starter-go/actions/runs/52092422580)
 
 ## ۳. gitleaks و اسکن وابستگی
 
