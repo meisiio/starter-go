@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:-password}
       POSTGRES_DB: ${DB_NAME:-labbank_reconciliation}
     ports:
-      - "${DB_PORT:-5432}:5432"
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - labbank_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -21,8 +21,8 @@ services:
     image: ${RABBITMQ_IMAGE:-rabbitmq:3.13-management}
     container_name: labbank-rabbitmq
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -135,6 +135,15 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "9086:8086"
+
+  # Operator dashboard: nginx with security headers, proxies the API (same origin).
+  frontend:
+    build: ./frontend
+    container_name: labbank-s6-frontend
+    depends_on:
+      - rcn
+    ports:
+      - "127.0.0.1:8096:8080"
 
 volumes:
   labbank_pgdata:

@@ -71,6 +71,12 @@ function createInitialWindow() {
 }
 
 export default function App() {
+  // Session 12: the operator token lives only in React state, never in web storage or the URL.
+  // A page reload signs the operator out.
+  const [token, setToken] = useState<string>('');
+  const [tokenInput, setTokenInput] = useState<string>('');
+  const authHeaders = () => ({ Authorization: `Bearer ${token}` });
+
   const [health, setHealth] = useState<HealthData | null>(null);
   const [healthLoading, setHealthLoading] = useState<boolean>(false);
   const [healthLatency, setHealthLatency] = useState<number | null>(null);
@@ -102,7 +108,6 @@ export default function App() {
   const [selectedException, setSelectedException] = useState<ExceptionItem | null>(null);
   const [resolveAction, setResolveAction] = useState<'RESOLVED' | 'DISMISSED'>('RESOLVED');
   const [resolveNotes, setResolveNotes] = useState<string>('');
-  const [resolveOperator, setResolveOperator] = useState<string>('financial_auditor_01');
   const [resolving, setResolving] = useState<boolean>(false);
   const [resolveProblem, setResolveProblem] = useState<Problem | null>(null);
   const [resolveSuccess, setResolveSuccess] = useState<string | null>(null);
@@ -155,6 +160,7 @@ export default function App() {
     setLoadingMore(true);
     try {
       const { data, error } = await api.GET('/api/v1/exceptions', {
+        headers: authHeaders(),
         params: { query: { limit: 50, cursor: nextCursor } },
       });
       if (version !== listVersion.current) return;
@@ -177,8 +183,12 @@ export default function App() {
     listVersion.current += 1;
     setLoadingExceptions(true);
     try {
-      const { data, error } = await api.GET('/api/v1/exceptions', { params: { query: { limit: 50 } } });
+      const { data, error, response } = await api.GET('/api/v1/exceptions', {
+        headers: authHeaders(),
+        params: { query: { limit: 50 } },
+      });
       if (error) {
+        if (response?.status === 401) setToken('');
         setListProblem(error as Problem);
         setExceptions([]);
         setNextCursor(null);
@@ -199,7 +209,7 @@ export default function App() {
     setCheckingStatus(true);
     try {
       // Independent requests: start both together instead of one after the other.
-      const [{ data, response }] = await Promise.all([api.GET('/api/v1/reconciliation-runs'), fetchExceptions()]);
+      const [{ data, response }] = await Promise.all([api.GET('/api/v1/reconciliation-runs', { headers: authHeaders() }), fetchExceptions()]);
       if (response.ok && data?.items) {
         const items = data.items as ReconciliationRunData[];
         setRecentRuns(items);
@@ -238,6 +248,7 @@ export default function App() {
 
     try {
       const { data, error, response } = await api.POST('/api/v1/reconciliation-runs', {
+        headers: authHeaders(),
         params: { header: { 'Idempotency-Key': idempotencyKey } },
         body: {
           from_time: fromTime,
@@ -314,11 +325,11 @@ export default function App() {
 
     try {
       const { data, error, response } = await api.PATCH('/api/v1/exceptions/{id}/resolve', {
+        headers: authHeaders(),
         params: { path: { id: selectedException.id } },
         body: {
           action: resolveAction,
           notes: resolveNotes.trim(),
-          operator_username: resolveOperator.trim() || 'financial_auditor_01',
           version: selectedException.version ?? 1,
         },
       });
@@ -370,8 +381,32 @@ export default function App() {
   useEffect(() => {
     fetchHealth();
     fetchReady();
-    fetchExceptions();
   }, []);
+
+  useEffect(() => {
+    if (token) fetchExceptions();
+  }, [token]);
+
+  const handleSignIn = (e: FormEvent) => {
+    e.preventDefault();
+    setListProblem(null);
+    setToken(tokenInput.trim());
+    setTokenInput('');
+  };
+
+  const handleSignOut = () => {
+    listVersion.current += 1;
+    setToken('');
+    setExceptions([]);
+    setNextCursor(null);
+    setSelectedException(null);
+    setLastRun(null);
+    setRecentRuns([]);
+    setRunProblem(null);
+    setRunUncertain(null);
+    setResolveProblem(null);
+    setResolveSuccess(null);
+  };
 
   const formatRials = (num: number) => {
     return new Intl.NumberFormat('fa-IR').format(num) + ' ریال';
@@ -575,6 +610,33 @@ export default function App() {
         </div>
       </section>
 
+      {!token ? (
+        <section className="card glass-panel" id="sign-in-section">
+          <form className="reconciliation-form" onSubmit={handleSignIn}>
+            <h2 className="card-title">Operator sign-in</h2>
+            <ProblemAlert problem={listProblem} />
+            <div className="form-grid">
+              <label className="form-field">
+                <span>Operator Token</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  required
+                />
+              </label>
+            </div>
+            <div className="form-actions">
+              <button type="submit" className="btn-primary">Sign in</button>
+            </div>
+          </form>
+        </section>
+      ) : (
+        <>
+          <button type="button" className="btn-secondary" id="btn-sign-out" onClick={handleSignOut}>
+            Sign out
+          </button>
       {/* Reconciliation Run Form & Exceptions Management */}
       <section className="card glass-panel" id="exceptions-section">
         <div className="card-header">
@@ -767,17 +829,6 @@ export default function App() {
                 </select>
               </label>
               <label className="form-field">
-                <span>Operator Username</span>
-                <input
-                  type="text"
-                  aria-label="Operator Username"
-                  value={resolveOperator}
-                  onChange={(e) => setResolveOperator(e.target.value)}
-                  disabled={resolving}
-                  required
-                />
-              </label>
-              <label className="form-field">
                 <span>Resolution Notes</span>
                 <input
                   type="text"
@@ -882,6 +933,8 @@ export default function App() {
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

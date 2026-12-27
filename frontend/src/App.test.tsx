@@ -30,6 +30,14 @@ function mockBackend(listResult: unknown, runsResult?: unknown) {
   });
 }
 
+// Session 12: the case list is only loaded after the operator has signed in.
+async function renderSignedIn() {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.type(screen.getByLabelText(/operator token/i), 'test-operator');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+}
+
 const emptyList = { data: { items: [], next_cursor: null }, response: ok };
 
 describe('App (component tests)', () => {
@@ -63,7 +71,7 @@ describe('App (component tests)', () => {
       response: ok,
     });
 
-    render(<App />);
+    await renderSignedIn();
 
     expect(await screen.findByText('f1111111-1111-1111-1111-111111111111')).toBeInTheDocument();
     expect(screen.getByText('AMOUNT_MISMATCH')).toBeInTheDocument();
@@ -90,7 +98,7 @@ describe('App (component tests)', () => {
       return { data: { items: [item(second ? 'ref-2' : 'ref-1')], next_cursor: second ? null : 'c1' }, response: ok };
     });
 
-    render(<App />);
+    await renderSignedIn();
     await userEvent.click(await screen.findByRole('button', { name: 'Load more' }));
 
     expect(await screen.findByText('ref-2')).toBeInTheDocument();
@@ -111,7 +119,7 @@ describe('App (component tests)', () => {
       response: { ok: false, status: 400, statusText: 'Bad Request' },
     });
 
-    render(<App />);
+    await renderSignedIn();
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('limit must not exceed 200');
@@ -136,7 +144,7 @@ describe('App (component tests)', () => {
       response: { ok: true, status: 201, statusText: 'Created' },
     });
 
-    render(<App />);
+    await renderSignedIn();
     const submitBtn = await screen.findByRole('button', { name: /run reconciliation/i });
 
     await user.click(submitBtn);
@@ -170,7 +178,7 @@ describe('App (component tests)', () => {
         }),
     );
 
-    render(<App />);
+    await renderSignedIn();
     const submitBtn = await screen.findByRole('button', { name: /run reconciliation/i });
     expect(submitBtn).not.toBeDisabled();
 
@@ -227,7 +235,7 @@ describe('App (component tests)', () => {
       response: { ok: false, status: 504, statusText: 'Gateway Timeout' },
     });
 
-    render(<App />);
+    await renderSignedIn();
     await user.click(await screen.findByRole('button', { name: /run reconciliation/i }));
 
     const notice = await screen.findByTestId('run-uncertain-notice');
@@ -261,7 +269,7 @@ describe('App (component tests)', () => {
       response: { ok: true, status: 201, statusText: 'Created' },
     });
 
-    render(<App />);
+    await renderSignedIn();
     await user.click(await screen.findByRole('button', { name: /run reconciliation/i }));
 
     const card = await screen.findByTestId('run-status-card');
@@ -323,7 +331,7 @@ describe('App (component tests)', () => {
       response: { ok: false, status: 409, statusText: 'Conflict' },
     });
 
-    render(<App />);
+    await renderSignedIn();
     const resolveBtn = await screen.findByRole('button', { name: /^resolve$/i });
     await user.click(resolveBtn);
 
@@ -332,11 +340,11 @@ describe('App (component tests)', () => {
     await user.click(screen.getByRole('button', { name: /save resolution/i }));
 
     expect(patch).toHaveBeenCalledWith('/api/v1/exceptions/{id}/resolve', {
+      headers: { Authorization: 'Bearer test-operator' },
       params: { path: { id: openItem.id } },
       body: {
         action: 'RESOLVED',
         notes: 'Resolution from tab 2',
-        operator_username: 'financial_auditor_01',
         version: 1,
       },
     });
@@ -382,7 +390,7 @@ describe('App (component tests)', () => {
         }),
     );
 
-    render(<App />);
+    await renderSignedIn();
     await user.click(await screen.findByRole('button', { name: /^resolve$/i }));
     await user.type(screen.getByLabelText(/resolution notes/i), 'Verified adjustment');
     const saveBtn = screen.getByRole('button', { name: /save resolution/i });
@@ -397,5 +405,25 @@ describe('App (component tests)', () => {
     });
 
     await waitFor(() => expect(screen.getByTestId('resolve-success-notice')).toBeInTheDocument());
+  });
+
+  it('asks for a token first and keeps it out of web storage', async () => {
+    mockBackend(emptyList);
+    render(<App />);
+    expect(get).not.toHaveBeenCalledWith('/api/v1/exceptions', expect.anything());
+
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/operator token/i), 'secret-token');
+    await user.click(screen.getByRole('button', { name: /sign in/i }));
+
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith('/api/v1/exceptions', {
+        headers: { Authorization: 'Bearer secret-token' },
+        params: { query: { limit: 50 } },
+      }),
+    );
+    expect(JSON.stringify({ ...localStorage })).not.toContain('secret-token');
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain('secret-token');
+    expect(window.location.href).not.toContain('secret-token');
   });
 });
