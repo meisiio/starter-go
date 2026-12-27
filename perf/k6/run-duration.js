@@ -18,6 +18,8 @@ const RUNS = Number(__ENV.RUNS || 3);
 const NAME = __ENV.NAME || 'run';
 const body = open(`../${__ENV.BODY || 'data/run-body.json'}`);
 
+const auth = { Authorization: `Bearer ${__ENV.OPERATOR_TOKEN}` };
+
 const runDuration = new Trend('run_duration', true);
 
 export const options = {
@@ -28,7 +30,7 @@ export const options = {
 export default function () {
   const t0 = Date.now();
   const res = http.post(BASE_URL + START_PATH, body.replaceAll('{uuid}', `${Date.now()}-${__ITER}`), {
-    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `k6-run-${Date.now()}-${__ITER}` },
+    headers: { ...auth, 'Content-Type': 'application/json', 'Idempotency-Key': `k6-run-${Date.now()}-${__ITER}` },
   });
   check(res, { 'run accepted': (r) => [200, 201, 202].includes(r.status) });
   const id = res.json('id') || res.json('run_id');
@@ -36,7 +38,7 @@ export default function () {
   while (!DONE.includes(status)) {
     if (Date.now() - t0 > 30 * 60 * 1000) break;
     sleep(0.5);
-    status = http.get(`${BASE_URL}${START_PATH}/${id}`, { tags: { name: `GET ${START_PATH}/{id}` } }).json(STATUS_FIELD);
+    status = http.get(`${BASE_URL}${START_PATH}/${id}`, { headers: auth, tags: { name: `GET ${START_PATH}/{id}` } }).json(STATUS_FIELD);
   }
   runDuration.add(Date.now() - t0);
   console.log(`run ${__ITER + 1}: ${status} in ${((Date.now() - t0) / 1000).toFixed(1)} s`);

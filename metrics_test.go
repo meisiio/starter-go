@@ -8,7 +8,8 @@ import (
 )
 
 func TestMetricsUseRouteTemplate(t *testing.T) {
-	h := (&Server{}).routes()
+	srv := &Server{}
+	h := testAuth(srv, srv.routes())
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/exceptions/not-a-uuid", nil))
 
 	rec := httptest.NewRecorder()

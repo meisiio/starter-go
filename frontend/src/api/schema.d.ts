@@ -168,6 +168,169 @@ export interface paths {
         patch: operations["resolveException"];
         trace?: never;
     };
+    "/api/v1/exceptions/{id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move an OPEN exception to UNDER_REVIEW */
+        post: operations["startExceptionReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/exceptions/{id}/correction-proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List correction proposals of an exception */
+        get: operations["listCorrectionProposals"];
+        put?: never;
+        /** Propose a correction for an exception */
+        post: operations["createCorrectionProposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/correction-proposals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a correction proposal */
+        get: operations["getCorrectionProposal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/correction-proposals/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve a proposal (by an operator other than its author) and resolve the exception */
+        post: operations["approveCorrectionProposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/correction-proposals/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject a proposal; the exception stays UNDER_REVIEW */
+        post: operations["rejectCorrectionProposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/approvals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a reversal approval (S2)
+         * @description Read-only view for the first check and for display. The authoritative check is consume. `status` is APPROVED, CONSUMED, REVOKED or EXPIRED.
+         */
+        get: operations["getApproval"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/approvals/{id}/consume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Consume a reversal approval exactly once (S2)
+         * @description Called by S2 inside its reversal transaction, right before commit. The Idempotency-Key is the Idempotency-Key of the reverse request (one operation, one key in both services). Repeating the call with the same key and body returns the first answer, also if it was lost. A successful consume is never undone; there is no release.
+         */
+        post: operations["consumeApproval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/approvals/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke an approval that has not been consumed */
+        post: operations["revokeApproval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/approvals/{id}/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask S2 to post the reversal for an approval
+         * @description Sends the reverse request to S2 with this Idempotency-Key and the approval references. S2 consumes the approval itself. After a timeout, repeat the call with the same key.
+         */
+        post: operations["executeApproval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reconciliations/jobs": {
         parameters: {
             query?: never;
@@ -216,6 +379,139 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AccountExceptionItem: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            reference_id: string;
+            /** @enum {string} */
+            discrepancy_type: "AMOUNT_MISMATCH" | "MISSING_IN_LEDGER" | "MISSING_IN_SETTLEMENT" | "STATUS_CONFLICT" | "DUPLICATE_ENTRY";
+            /** Format: int64 */
+            expected_amount: number;
+            /** Format: int64 */
+            actual_amount: number;
+            /** Format: int64 */
+            difference: number;
+            currency: string;
+            /** @enum {string} */
+            status: "OPEN" | "UNDER_REVIEW" | "RESOLVED" | "DISMISSED";
+            /** Format: date-time */
+            created_at: string;
+        };
+        StartReviewRequest: {
+            /**
+             * @deprecated
+             * @description Ignored since session 12; the operator is taken from the token.
+             */
+            operator_username?: string;
+            version?: number;
+        };
+        CreateCorrectionProposalRequest: {
+            /** @enum {string} */
+            action_type: "LEDGER_ADJUSTMENT" | "LEDGER_REVERSAL" | "SETTLEMENT_FOLLOW_UP";
+            amount: components["schemas"]["Money"];
+            reason: string;
+            /**
+             * @deprecated
+             * @description Ignored since session 12; the operator is taken from the token.
+             */
+            operator_username?: string;
+            /**
+             * Format: uuid
+             * @description Ledger entry to reverse. Required for LEDGER_REVERSAL; defaults to the exception's entry.
+             */
+            entry_id?: string;
+        };
+        DecideCorrectionProposalRequest: {
+            /**
+             * @deprecated
+             * @description Ignored since session 12; the operator is taken from the token.
+             */
+            operator_username?: string;
+            notes: string;
+        };
+        CorrectionProposal: {
+            /** Format: uuid */
+            entry_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Set once a LEDGER_REVERSAL proposal is approved
+             */
+            approval_id?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            exception_id: string;
+            /** @enum {string} */
+            action_type: "LEDGER_ADJUSTMENT" | "LEDGER_REVERSAL" | "SETTLEMENT_FOLLOW_UP";
+            amount: components["schemas"]["Money"];
+            reason: string;
+            /** @enum {string} */
+            status: "PENDING" | "APPROVED" | "REJECTED";
+            proposed_by: string;
+            decided_by?: string | null;
+            decision_notes?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            decided_at?: string | null;
+        };
+        CorrectionProposalListResponse: {
+            items: components["schemas"]["CorrectionProposal"][];
+            next_cursor?: string | null;
+        };
+        Approval: {
+            /** Format: uuid */
+            approval_id: string;
+            /** Format: uuid */
+            case_id: string;
+            /** @enum {string} */
+            status: "APPROVED" | "CONSUMED" | "REVOKED" | "EXPIRED";
+            /** Format: uuid */
+            entry_id: string;
+            amount: components["schemas"]["Money"];
+            approved_by: string;
+            /** Format: date-time */
+            approved_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            consumed_at?: string;
+        };
+        ConsumeApprovalRequest: {
+            /** Format: uuid */
+            case_id: string;
+            /** Format: uuid */
+            entry_id: string;
+            /** Format: int64 */
+            amount: number;
+            /** @example IRR */
+            currency: string;
+        };
+        ConsumeApprovalResponse: {
+            /** Format: uuid */
+            approval_id: string;
+            /** Format: uuid */
+            case_id: string;
+            /** Format: uuid */
+            entry_id: string;
+            /** Format: int64 */
+            amount: number;
+            currency: string;
+            /** @enum {string} */
+            status: "CONSUMED";
+            approved_by: string;
+            /** Format: date-time */
+            approved_at: string;
+        };
+        RevokeApprovalRequest: {
+            /**
+             * @deprecated
+             * @description Ignored since session 12; the operator is taken from the token.
+             */
+            operator_username?: string;
+            notes: string;
+        };
         HealthResponse: {
             /** @example ok */
             status: string;
@@ -303,6 +599,7 @@ export interface components {
         };
         ReconciliationJobListResponse: {
             items: components["schemas"]["ReconciliationJob"][];
+            next_cursor?: string | null;
         };
         DiscrepancyException: {
             /**
@@ -369,8 +666,12 @@ export interface components {
             action: "RESOLVED" | "DISMISSED" | "ADJUSTED";
             /** @example Verified with clearing bank statement; manual adjustment scheduled. */
             notes: string;
-            /** @example financial_auditor_01 */
-            operator_username: string;
+            /**
+             * @deprecated
+             * @description Ignored since session 12; the operator is taken from the token.
+             * @example financial_auditor_01
+             */
+            operator_username?: string;
             /**
              * @description Optional optimistic lock version previously read from GET /api/v1/exceptions
              * @example 1
@@ -410,12 +711,44 @@ export interface components {
             correlation_id?: string;
         };
     };
-    responses: never;
+    responses: {
+        /** @description Missing or invalid credentials */
+        Error401: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["ProblemDetails"];
+            };
+        };
+        /** @description Valid identity without the needed role */
+        Error403: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["ProblemDetails"];
+            };
+        };
+        /** @description Request body larger than 1 MiB */
+        Error413: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["ProblemDetails"];
+            };
+        };
+    };
     parameters: {
         /** @description Distributed tracing correlation identifier (GEN-08) */
         XCorrelationID: string;
         /** @description Client-provided idempotency key for safe retries (GEN-07) */
         IdempotencyKey: string;
+        /** @description Page size (GEN-09) */
+        Limit: number;
+        /** @description Opaque next_cursor of the previous page (GEN-09) */
+        Cursor: string;
     };
     requestBodies: never;
     headers: never;
@@ -483,7 +816,12 @@ export interface operations {
     };
     listReconciliationRuns: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size (GEN-09) */
+                limit?: components["parameters"]["Limit"];
+                /** @description Opaque next_cursor of the previous page (GEN-09) */
+                cursor?: components["parameters"]["Cursor"];
+            };
             header?: {
                 /** @description Distributed tracing correlation identifier (GEN-08) */
                 "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
@@ -502,6 +840,8 @@ export interface operations {
                     "application/json": components["schemas"]["ReconciliationJobListResponse"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Internal server error */
             500: {
                 headers: {
@@ -549,6 +889,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Conflict or reused Idempotency-Key with different payload (IDEMPOTENCY_KEY_REUSED) */
             409: {
                 headers: {
@@ -558,6 +900,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            413: components["responses"]["Error413"];
             /** @description Upstream dependency unavailable (SERVICE_UNAVAILABLE) */
             503: {
                 headers: {
@@ -611,6 +954,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Run not found */
             404: {
                 headers: {
@@ -624,14 +969,7 @@ export interface operations {
     };
     getAccountExceptions: {
         parameters: {
-            query?: {
-                /** @description Optional filter by exception status */
-                status?: "OPEN" | "UNDER_REVIEW" | "RESOLVED" | "DISMISSED";
-                /** @description Maximum number of records to return (maximum 200) */
-                limit?: number;
-                /** @description Opaque pagination cursor (GEN-09) */
-                cursor?: string;
-            };
+            query?: never;
             header?: {
                 /** @description Distributed tracing correlation identifier (GEN-08) */
                 "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
@@ -644,13 +982,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description List of exceptions recorded for the account */
+            /** @description List of exceptions recorded for the account, newest first (plain array) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExceptionListResponse"];
+                    "application/json": components["schemas"]["AccountExceptionItem"][];
                 };
             };
             /** @description Invalid account UUID format or invalid query parameter */
@@ -662,6 +1000,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Account not found or has no recorded record */
             404: {
                 headers: {
@@ -719,6 +1059,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Internal server error */
             500: {
                 headers: {
@@ -763,6 +1105,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Exception not found */
             404: {
                 headers: {
@@ -822,6 +1166,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Exception not found */
             404: {
                 headers: {
@@ -840,6 +1186,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            413: components["responses"]["Error413"];
             /** @description Internal server error */
             500: {
                 headers: {
@@ -851,9 +1198,644 @@ export interface operations {
             };
         };
     };
-    listReconciliationJobs: {
+    startExceptionReview: {
         parameters: {
             query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                /** @description Client-provided idempotency key for safe retries (GEN-07) */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description Exception UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscrepancyException"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Conflicting state, or reused Idempotency-Key */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+        };
+    };
+    listCorrectionProposals: {
+        parameters: {
+            query?: {
+                /** @description Page size (GEN-09) */
+                limit?: components["parameters"]["Limit"];
+                /** @description Opaque next_cursor of the previous page (GEN-09) */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path: {
+                /** @description Exception UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Proposals, oldest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionProposalListResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Exception not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    createCorrectionProposal: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                /** @description Client-provided idempotency key for safe retries (GEN-07) */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description Exception UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCorrectionProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionProposal"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Conflicting state, or reused Idempotency-Key */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+        };
+    };
+    getCorrectionProposal: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path: {
+                /** @description Proposal UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionProposal"];
+                };
+            };
+            /** @description Invalid UUID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Proposal not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    approveCorrectionProposal: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                /** @description Client-provided idempotency key for safe retries (GEN-07) */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description Proposal UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideCorrectionProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionProposal"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            /** @description Self approval is not allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Conflicting state, or reused Idempotency-Key */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+        };
+    };
+    rejectCorrectionProposal: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                /** @description Client-provided idempotency key for safe retries (GEN-07) */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description Proposal UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideCorrectionProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionProposal"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Conflicting state, or reused Idempotency-Key */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+        };
+    };
+    getApproval: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+            };
+            path: {
+                /** @description Approval UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The approval */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Approval"];
+                };
+            };
+            /** @description Invalid UUID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Missing or invalid service token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            403: components["responses"]["Error403"];
+            /** @description Approval not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    consumeApproval: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                "Idempotency-Key": string;
+            };
+            path: {
+                /** @description Approval UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConsumeApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Consumed (or replay of the first successful answer) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConsumeApprovalResponse"];
+                };
+            };
+            /** @description Invalid body or missing Idempotency-Key */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Missing or invalid service token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description case_id, entry_id, amount or currency do not match the approval (FORBIDDEN) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Approval not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Revoked, expired, already consumed by another operation, or IDEMPOTENCY_KEY_REUSED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+            /** @description S6 unavailable. S2 must not post the reversal (fail closed) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    revokeApproval: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                /** @description Client-provided idempotency key for safe retries (GEN-07) */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description Approval UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Approval"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Approval not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Already consumed or revoked */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+        };
+    };
+    executeApproval: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Distributed tracing correlation identifier (GEN-08) */
+                "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
+                "Idempotency-Key": string;
+            };
+            path: {
+                /** @description Approval UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description S2 answer (status and body are passed through) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Missing Idempotency-Key */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            /** @description Approval not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Revoked or expired */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            413: components["responses"]["Error413"];
+            /** @description S2 unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description S2 timed out; the result is unknown, repeat with the same key */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    listReconciliationJobs: {
+        parameters: {
+            query?: {
+                /** @description Page size (GEN-09) */
+                limit?: components["parameters"]["Limit"];
+                /** @description Opaque next_cursor of the previous page (GEN-09) */
+                cursor?: components["parameters"]["Cursor"];
+            };
             header?: {
                 /** @description Distributed tracing correlation identifier (GEN-08) */
                 "X-Correlation-ID"?: components["parameters"]["XCorrelationID"];
@@ -872,6 +1854,8 @@ export interface operations {
                     "application/json": components["schemas"]["ReconciliationJobListResponse"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
         };
     };
     createReconciliationJob: {
@@ -910,6 +1894,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Conflict or reused idempotency key with different payload */
             409: {
                 headers: {
@@ -919,6 +1905,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            413: components["responses"]["Error413"];
             /** @description Internal server error */
             500: {
                 headers: {
@@ -981,6 +1968,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
             /** @description Job not found */
             404: {
                 headers: {

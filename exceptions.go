@@ -47,7 +47,7 @@ func (s *Server) GetExceptionHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	if _, err := uuid.Parse(idStr); err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Exception ID",
-			fmt.Sprintf("Invalid exception UUID format: %q", idStr))
+			"Exception id must be a UUID")
 		return
 	}
 	if s.db == nil {
@@ -114,9 +114,7 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 			"action must be one of RESOLVED, DISMISSED, ADJUSTED")
 		return
 	}
-	if strings.TrimSpace(req.Notes) == "" || strings.TrimSpace(req.OperatorUsername) == "" {
-		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Missing Fields",
-			"notes and operator_username are required")
+	if !verifiedOperator(w, r, &req.OperatorUsername) || !validText(w, r, "notes", req.Notes) {
 		return
 	}
 	if req.Version != nil && *req.Version < 1 {

@@ -112,6 +112,13 @@ jobs:
       - name: Generate small source data (10,000 transfers)
         run: cd stub && python3 gen_s6_data.py --transfers 10000
 
+      - name: Create a throw-away operator for this run
+        run: |
+          token=$(openssl rand -hex 32)
+          echo "::add-mask::$token"
+          echo "OPERATOR_TOKEN=$token" >> "$GITHUB_ENV"
+          echo "RCN_OPERATORS=ci:$(printf %s "$token" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
       - name: Start the service, its database and the stub
         run: |
           docker compose up -d --build postgres neighbours rcn

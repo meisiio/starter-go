@@ -1,6 +1,6 @@
 module example.com/softwarelab/starter
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/cenkalti/backoff/v4 v4.3.0

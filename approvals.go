@@ -17,7 +17,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -74,20 +73,6 @@ func (s *Server) approvalTTL() time.Duration {
 	return time.Duration(m) * time.Minute
 }
 
-// requireServiceToken authenticates S2 (scope approvals.consume). With no token configured
-// every request is rejected, so a misconfigured deployment fails closed.
-func (s *Server) requireServiceToken(w http.ResponseWriter, r *http.Request) bool {
-	want := "Bearer " + s.cfg.ApprovalsToken
-	got := r.Header.Get("Authorization")
-	if s.cfg.ApprovalsToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized",
-			"A valid service token for scope approvals.consume is required")
-		return false
-	}
-	return true
-}
-
 func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {
@@ -141,9 +126,6 @@ func (s *Server) verifyReversalAgainstLedger(w http.ResponseWriter, r *http.Requ
 // GetApprovalHandler serves GET /api/v1/approvals/{id}: a read-only view for the first check
 // and for display. The authoritative check is consume.
 func (s *Server) GetApprovalHandler(w http.ResponseWriter, r *http.Request) {
-	if !s.requireServiceToken(w, r) {
-		return
-	}
 	id, ok := pathUUID(w, r, "Approval")
 	if !ok {
 		return
@@ -188,9 +170,6 @@ type ConsumeApprovalResponse struct {
 //	403 case/entry/amount/currency do not match the approval
 //	409 revoked, expired, already consumed with another key, or same key with another body
 func (s *Server) ConsumeApprovalHandler(w http.ResponseWriter, r *http.Request) {
-	if !s.requireServiceToken(w, r) {
-		return
-	}
 	id, ok := pathUUID(w, r, "Approval")
 	if !ok {
 		return
@@ -206,9 +185,9 @@ func (s *Server) ConsumeApprovalHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	caseID, err1 := uuid.Parse(req.CaseID)
 	entryID, err2 := uuid.Parse(req.EntryID)
-	if err1 != nil || err2 != nil || req.Amount == nil || *req.Amount < 0 || req.Currency == "" {
+	if err1 != nil || err2 != nil || req.Amount == nil || *req.Amount <= 0 || req.Currency == "" {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Body",
-			`case_id and entry_id must be UUIDs, amount an integer and currency a code such as "IRR"`)
+			`case_id and entry_id must be UUIDs, amount a positive integer and currency a code such as "IRR"`)
 		return
 	}
 	hash := canonicalRequestHash(raw)
@@ -288,11 +267,10 @@ func (s *Server) RevokeApprovalHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var req RevokeApprovalRequest
 	raw, ok := decodeBody(w, r, &req)
-	if !ok || !validOperator(w, r, &req.OperatorUsername) {
+	if !ok || !verifiedOperator(w, r, &req.OperatorUsername) {
 		return
 	}
-	if strings.TrimSpace(req.Notes) == "" {
-		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Missing Fields", "notes is required")
+	if !validText(w, r, "notes", req.Notes) {
 		return
 	}
 	s.runIdempotent(w, r, "POST /api/v1/approvals/"+id+"/revoke", raw, http.StatusOK,
@@ -359,6 +337,11 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		var pe *S2ProblemError
 		if errors.As(err, &pe) {
+			// S2 refusing our key is our problem, not the operator's: never pass 401/403 through.
+			if pe.StatusCode == http.StatusUnauthorized || pe.StatusCode == http.StatusForbidden {
+				writeUpstreamError(w, r, "S2-LDG", err)
+				return
+			}
 			writeProblem(w, r, pe.StatusCode, pe.Code, pe.Title, pe.Detail)
 			return
 		}

@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"net/http"
+	"reflect"
 	"testing"
 )
 
@@ -33,14 +34,18 @@ func TestAPITriggerJobReturns500WhenDatabaseFails(t *testing.T) {
 	lab5AssertProblem(t, rec, http.StatusInternalServerError, "INTERNAL_ERROR")
 }
 
-func TestAPICORSPreflightReturns204(t *testing.T) {
-	rec := lab5Do(lab5Router(lab5NoDBServer()), http.MethodOptions, "/api/v1/exceptions",
-		map[string]string{"Origin": "http://localhost:5173"})
-	if rec.Code != http.StatusNoContent {
-		t.Errorf("status = %d, want 204", rec.Code)
-	}
-	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Errorf("missing CORS header: %v", rec.Header())
+// Session 12: this test used to expect "*". Now only the configured front-end origin is allowed.
+func TestAPICORSPreflightAllowsOnlyConfiguredOrigin(t *testing.T) {
+	srv := lab5NoDBServer()
+	srv.cfg.CORSOrigins = []string{"http://localhost:5173"}
+	for origin, want := range map[string]string{"http://localhost:5173": "http://localhost:5173", "https://evil.example": ""} {
+		rec := lab5Do(lab5Router(srv), http.MethodOptions, "/api/v1/exceptions", map[string]string{"Origin": origin})
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("status = %d, want 204", rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
+			t.Errorf("origin %s: Access-Control-Allow-Origin = %q, want %q", origin, got, want)
+		}
 	}
 }
 
@@ -64,6 +69,10 @@ func TestUnitLoadConfigReadsEveryEnvironmentVariable(t *testing.T) {
 	t.Setenv("SETTLEMENT_TIMEOUT_MS", "900")
 	t.Setenv("RABBITMQ_URL", "amqp://guest:guest@rmq:5672/")
 	t.Setenv("OUTBOX_POLL_INTERVAL_MS", "250")
+	for _, name := range []string{"RCN_OPERATORS", "CORS_ALLOWED_ORIGINS", "S2_TO_S6_APPROVALS_KEY", "S2_TO_S6_APPROVALS_KEY_SHA256",
+		"S1_TO_S6_EXCEPTIONS_KEY", "S1_TO_S6_EXCEPTIONS_KEY_SHA256"} {
+		t.Setenv(name, "")
+	}
 
 	want := Config{
 		ServiceName:          "S6-TEST",
@@ -83,10 +92,10 @@ func TestUnitLoadConfigReadsEveryEnvironmentVariable(t *testing.T) {
 		RabbitMQURL:          "amqp://guest:guest@rmq:5672/",
 		OutboxPollIntervalMs: 250,
 		ApprovalTTLMinutes:   45,
-		ApprovalsToken:       "consume-token",
+		S2ApprovalsKeyHash:   hashToken("consume-token"),
 		S2ReverseToken:       "reverse-token",
 	}
-	if got := loadConfig(); got != want {
+	if got := loadConfig(); !reflect.DeepEqual(got, want) {
 		t.Errorf("loadConfig() = %+v, want %+v", got, want)
 	}
 }

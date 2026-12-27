@@ -10,7 +10,6 @@ package main
 // and it is up to the owner of the data (S2 ledger) to post the reversal/adjustment.
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -57,16 +56,22 @@ func pathUUID(w http.ResponseWriter, r *http.Request, what string) (string, bool
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid "+what+" ID",
-			fmt.Sprintf("Invalid %s UUID format: %q", strings.ToLower(what), r.PathValue("id")))
+			fmt.Sprintf("%s id must be a UUID", what))
 		return "", false
 	}
 	return id.String(), true
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeTooLarge(w, r)
+		return nil, false
+	}
 	if err == nil {
-		err = json.NewDecoder(bytes.NewReader(raw)).Decode(dst)
+		// Unmarshal, unlike Decoder.Decode, also rejects data after the JSON value.
+		err = json.Unmarshal(raw, dst)
 	}
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid JSON", "request body must be valid JSON")
@@ -75,11 +80,25 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) ([]byte, bool) 
 	return raw, true
 }
 
-func validOperator(w http.ResponseWriter, r *http.Request, name *string) bool {
-	*name = strings.TrimSpace(*name)
-	if *name == "" || len([]rune(*name)) > 100 {
-		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Operator",
-			"operator_username is required (at most 100 characters)")
+const maxTextLength = 2000
+
+// validText allows a non-blank text of at most maxTextLength characters without NUL
+// (PostgreSQL cannot store NUL, which would end as a 500).
+func validText(w http.ResponseWriter, r *http.Request, field, value string) bool {
+	if strings.TrimSpace(value) == "" || len([]rune(value)) > maxTextLength || strings.ContainsRune(value, 0) {
+		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid "+field,
+			fmt.Sprintf("%s is required: at most %d characters, no NUL character", field, maxTextLength))
+		return false
+	}
+	return true
+}
+
+// verifiedOperator overwrites *name with the authenticated operator. Whatever the body
+// said in operator_username is ignored (two-person rule, RCN-BR-03).
+func verifiedOperator(w http.ResponseWriter, r *http.Request, name *string) bool {
+	*name = operatorName(r)
+	if *name == "" {
+		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized", "Valid credentials are required")
 		return false
 	}
 	return true
@@ -95,6 +114,9 @@ func (s *Server) runIdempotent(w http.ResponseWriter, r *http.Request, op string
 	}
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	hash := canonicalRequestHash(rawBody)
+	if actor := operatorName(r); actor != "" {
+		hash += ":" + actor // another operator reusing the key gets 409, not the first one's answer
+	}
 
 	var (
 		status int
@@ -236,7 +258,7 @@ func (s *Server) StartReviewHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var req StartReviewRequest
 	raw, ok := decodeBody(w, r, &req)
-	if !ok || !validOperator(w, r, &req.OperatorUsername) {
+	if !ok || !verifiedOperator(w, r, &req.OperatorUsername) {
 		return
 	}
 	if req.Version != nil && *req.Version < 1 {
@@ -308,17 +330,17 @@ func (s *Server) CreateProposalHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var req CreateProposalRequest
 	raw, ok := decodeBody(w, r, &req)
-	if !ok || !validOperator(w, r, &req.OperatorUsername) {
+	if !ok || !verifiedOperator(w, r, &req.OperatorUsername) {
 		return
 	}
 	var invalid string
 	switch {
 	case !validCorrectionActions[req.ActionType]:
 		invalid = "action_type must be one of LEDGER_ADJUSTMENT, LEDGER_REVERSAL, SETTLEMENT_FOLLOW_UP"
-	case req.Amount == nil || req.Amount.Amount < 0 || req.Amount.Currency != "IRR":
-		invalid = `amount is required as {"amount": <non-negative integer>, "currency": "IRR"}`
-	case strings.TrimSpace(req.Reason) == "":
-		invalid = "reason is required"
+	case req.Amount == nil || req.Amount.Amount <= 0 || req.Amount.Currency != "IRR":
+		invalid = `amount is required as {"amount": <positive integer>, "currency": "IRR"}`
+	case strings.TrimSpace(req.Reason) == "" || len([]rune(req.Reason)) > maxTextLength || strings.ContainsRune(req.Reason, 0):
+		invalid = "reason is required: at most 2000 characters, no NUL character"
 	}
 	if req.EntryID != nil {
 		u, err := uuid.Parse(*req.EntryID)
@@ -399,11 +421,10 @@ func (s *Server) decideProposal(w http.ResponseWriter, r *http.Request, verb, de
 	}
 	var req DecideProposalRequest
 	raw, ok := decodeBody(w, r, &req)
-	if !ok || !validOperator(w, r, &req.OperatorUsername) {
+	if !ok || !verifiedOperator(w, r, &req.OperatorUsername) {
 		return
 	}
-	if strings.TrimSpace(req.Notes) == "" {
-		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Missing Fields", "notes is required")
+	if !validText(w, r, "notes", req.Notes) {
 		return
 	}
 	cid := correlationID(r)
@@ -540,7 +561,7 @@ func parsePageParams(w http.ResponseWriter, r *http.Request, defaultLimit int) (
 		c, err := decodeExceptionCursor(v)
 		if err != nil {
 			writeProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid cursor",
-				"cursor is not a valid token: "+err.Error())
+				"cursor is not a valid token")
 			return 0, nil, false
 		}
 		cursor = &c
