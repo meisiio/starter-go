@@ -1173,7 +1173,7 @@ components:
           format: uuid
         discrepancy_type:
           type: string
-          enum: [AMOUNT_MISMATCH, MISSING_IN_LEDGER, MISSING_IN_SETTLEMENT, STATUS_CONFLICT, DUPLICATE_ENTRY]
+          enum: [AMOUNT_MISMATCH, MISSING_IN_LEDGER, MISSING_IN_SETTLEMENT, MISSING_IN_PAYMENT, STATUS_CONFLICT, DUPLICATE_ENTRY, STALE_TRANSFER]
         expected_amount:
           type: integer
           format: int64
@@ -1465,6 +1465,10 @@ components:
           type: string
           enum: [PENDING, RUNNING, COMPLETED, PARTIAL, FAILED]
           example: "COMPLETED"
+        scope:
+          type: string
+          enum: [ALL, SATNA, PAYA, INTERNAL]
+          example: "ALL"
         from_time:
           type: string
           format: date-time
@@ -1512,7 +1516,6 @@ components:
       type: object
       required:
         - id
-        - account_id
         - type
         - status
         - difference_amount
@@ -1531,14 +1534,21 @@ components:
         account_id:
           type: string
           format: uuid
-          description: Bank account UUID associated with this discrepancy (consumed by S1)
+          nullable: true
+          description: Bank account UUID associated with this discrepancy (null when unknown)
           example: "0192a7d1-0001-7000-8000-00000000a001"
+        entry_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Ledger journal entry UUID associated with this discrepancy (when known)
+          example: "0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11"
         transaction_reference:
           type: string
           example: "TX-20261025-998811"
         type:
           type: string
-          enum: [AMOUNT_MISMATCH, MISSING_IN_LEDGER, MISSING_IN_GATEWAY, DUPLICATE_ENTRY, STATUS_MISMATCH]
+          enum: [AMOUNT_MISMATCH, MISSING_IN_LEDGER, MISSING_IN_GATEWAY, MISSING_IN_PAYMENT, DUPLICATE_ENTRY, STATUS_MISMATCH, STALE_TRANSFER]
           example: "AMOUNT_MISMATCH"
         status:
           type: string
@@ -1575,6 +1585,7 @@ components:
       type: object
       required:
         - items
+        - open_count
       properties:
         items:
           type: array
@@ -1585,6 +1596,11 @@ components:
           nullable: true
           description: Cursor token for the next page (GEN-09)
           example: "eyJjcmVhdGVkX2F0IjoiMjAyNi0xMC0yNFQxMjoyMDowMFoiLCJpZCI6IjAxOTJhN2U0LTZiMWQtN2MzZS05YTQxLTJmNWQ4ZTBiN2MxMSJ9"
+        open_count:
+          type: integer
+          minimum: 0
+          description: Total number of active (OPEN or UNDER_REVIEW) exceptions across all pages
+          example: 2
 
     ResolveExceptionRequest:
       type: object

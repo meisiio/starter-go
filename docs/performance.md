@@ -11,7 +11,7 @@
 | شرط درستی | ۲۰۰ پرونده (۵۰ از هر نوع) برابر `stub/data/expected.json`؛ در هر شش اجرا برقرار بود |
 | همسایه‌ها | Stub: انتقال‌ها ۱۰، اسناد ۵ و گزارش تسویه ۵۰ میلی‌ثانیه برای هر درخواست؛ صفحه‌ی ۲۰۰ تایی |
 | منابع | `cpus: "2"` و `mem_limit: 1g` برای سرویس و PostgreSQL (`docker-compose.perf.yml`) |
-| ماشین | Intel Core i5-1334U، ۱۵ گیگابایت RAM، لینوکس، Docker Compose؛ <به برق وصل بود؟> |
+| ماشین | Intel Core i5-1334U، ۱۵ گیگابایت RAM، لینوکس، Docker Compose (وضعیت برق ثبت نشده بود) |
 | دستور اجرا | `bash perf/s6-bench.sh baseline` و `bash perf/s6-bench.sh after` |
 
 تغییرهایی که پیش از خط مبنا برای معتبر شدن اندازه‌گیری لازم شد:
@@ -69,7 +69,7 @@ Execution Time: 0.526 ms
 
 ## ۵. بهبود (فقط یکی)
 
-- تغییر: دریافت هم‌زمان S2، S3 و S5 (`reconciliation.go`، Commit با عنوان `perf(rcn): fetch S2, S3 and S5 concurrently`). لینک Pull Request: <لینک>
+- تغییر: دریافت هم‌زمان S2، S3 و S5 (`reconciliation.go`، Commit با عنوان `perf(rcn): fetch S2, S3 and S5 concurrently`). لینک Pull Request: https://github.com/meisiio/starter-go/pull/22
 - چرا این: مستقیم از شاهد می‌آید. Index یا دسته‌کردن درج‌ها روی حدود ۰٫۳٪ زمان اثر داشتند و صفحه‌ی بزرگ‌تر از ۲۰۰ خلاف GEN-09 است.
 - هزینه: سه منبع هم‌زمان بار می‌گیرند (از هر منبع همچنان یک درخواست در لحظه). حافظه‌ی اوج تقریباً همان است، چون داده‌ی هر سه پیش‌تر هم تا پایان مقایسه نگه داشته می‌شد. اگر یک منبع خطا بدهد، بقیه لغو نمی‌شوند تا اجرای `PARTIAL` ممکن بماند.
 - Cache: استفاده نشد.
@@ -86,7 +86,7 @@ Log سرویس پس از تغییر: `fetch_wall_ms` (حدود ۷٫۲ ثانیه
 
 تصویر داشبورد: `docs/perf/dashboard-after.png`
 
-تست‌های هم‌زمانی جلسه‌ی ۱۰ پس از تغییر: <لینک اجرای سبز CI>
+تست‌های هم‌زمانی جلسه‌ی ۱۰ پس از تغییر: https://github.com/meisiio/starter-go/actions/runs/51285183096
 
 ## ۷. وضعیت الزام
 

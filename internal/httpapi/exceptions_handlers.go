@@ -1,0 +1,340 @@
+package httpapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"example.com/softwarelab/starter/internal/clients"
+	"example.com/softwarelab/starter/internal/store"
+	"github.com/google/uuid"
+)
+
+// Discrepancy represents an exception case in S6-RCN.
+// AccountID is nil when no owning bank account is known.
+type Discrepancy struct {
+	ID                   string        `json:"id"`
+	JobID                string        `json:"job_id"`
+	AccountID            *string       `json:"account_id"`
+	EntryID              *string       `json:"entry_id,omitempty"`
+	TransactionReference string        `json:"transaction_reference"`
+	Type                 string        `json:"type"`
+	Status               string        `json:"status"`
+	LedgerAmount         clients.Money `json:"ledger_amount"`
+	GatewayAmount        clients.Money `json:"gateway_amount"`
+	DifferenceAmount     clients.Money `json:"difference_amount"`
+	Description          string        `json:"description"`
+	ResolutionNotes      *string       `json:"resolution_notes"`
+	ResolvedBy           *string       `json:"resolved_by"`
+	Version              int           `json:"version"`
+	CreatedAt            time.Time     `json:"created_at"`
+}
+
+// ExceptionsResponse represents a paginated list of discrepancy exceptions.
+type ExceptionsResponse struct {
+	Items      []Discrepancy `json:"items"`
+	NextCursor *string       `json:"next_cursor"`
+	OpenCount  int           `json:"open_count"`
+}
+
+// AccountExceptionItem represents a discrepancy item returned for Team 1 (Consumer).
+type AccountExceptionItem struct {
+	ID              string    `json:"id"`
+	ReferenceID     string    `json:"reference_id"`
+	DiscrepancyType string    `json:"discrepancy_type"`
+	ExpectedAmount  int64     `json:"expected_amount"`
+	ActualAmount    int64     `json:"actual_amount"`
+	Difference      int64     `json:"difference"`
+	Currency        string    `json:"currency"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// ResolveExceptionRequest matches OpenAPI ResolveExceptionRequest.
+type ResolveExceptionRequest struct {
+	Action           string `json:"action"`
+	Notes            string `json:"notes"`
+	OperatorUsername string `json:"operator_username"`
+	Version          *int   `json:"version,omitempty"`
+}
+
+// ValidExceptionStatuses lists all accepted ?status= query values.
+var ValidExceptionStatuses = map[string]bool{
+	"OPEN":         true,
+	"UNDER_REVIEW": true,
+	"RESOLVED":     true,
+	"DISMISSED":    true,
+}
+
+func mapDiscrepancyType(dbType string) string {
+	switch dbType {
+	case "MISSING_IN_SETTLEMENT":
+		return "MISSING_IN_GATEWAY"
+	case "STATUS_CONFLICT":
+		return "STATUS_MISMATCH"
+	default:
+		return dbType
+	}
+}
+
+func mapResolveActionToStatus(action string) (string, bool) {
+	switch strings.ToUpper(strings.TrimSpace(action)) {
+	case "RESOLVED", "ADJUSTED":
+		return "RESOLVED", true
+	case "DISMISSED":
+		return "DISMISSED", true
+	default:
+		return "", false
+	}
+}
+
+func scanException(row interface{ Scan(...any) error }) (Discrepancy, error) {
+	var (
+		d                    Discrepancy
+		acctID, entryID      sql.NullString
+		dbType, currency     string
+		ledger, gateway, dif int64
+	)
+	err := row.Scan(
+		&d.ID, &d.JobID, &acctID, &entryID, &d.TransactionReference, &dbType, &d.Status,
+		&ledger, &gateway, &dif, &currency,
+		&d.ResolutionNotes, &d.ResolvedBy, &d.Version, &d.CreatedAt,
+	)
+	if err != nil {
+		return d, err
+	}
+	if acctID.Valid && acctID.String != "" {
+		v := acctID.String
+		d.AccountID = &v
+	}
+	if entryID.Valid && entryID.String != "" {
+		v := entryID.String
+		d.EntryID = &v
+	}
+	currency = strings.TrimSpace(currency)
+	d.Type = mapDiscrepancyType(dbType)
+	d.LedgerAmount = clients.Money{Amount: ledger, Currency: currency}
+	d.GatewayAmount = clients.Money{Amount: gateway, Currency: currency}
+	d.DifferenceAmount = clients.Money{Amount: dif, Currency: currency}
+	d.Description = fmt.Sprintf("%s: expected %d %s, actual %d", dbType, ledger, currency, gateway)
+	d.CreatedAt = d.CreatedAt.UTC()
+	return d, nil
+}
+
+const exceptionSelectColumns = `
+	id::text, COALESCE(job_id::text, ''), account_id::text, entry_id::text, reference_id::text,
+	discrepancy_type, status, expected_amount, actual_amount, difference_amount, currency,
+	resolution_notes, resolved_by, version, created_at`
+
+// ListExceptionsHandler serves GET /api/v1/exceptions (GEN-09).
+func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
+	limit, cursor, ok := parsePageParams(w, r, DefaultExceptionsLimit)
+	if !ok {
+		return
+	}
+	status := r.URL.Query().Get("status")
+	if status != "" && !ValidExceptionStatuses[status] {
+		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid status",
+			"status must be one of OPEN, UNDER_REVIEW, RESOLVED, DISMISSED")
+		return
+	}
+	if s.DB == nil {
+		WriteProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", "The request could not be processed")
+		return
+	}
+
+	var conds []string
+	var args []any
+	if status != "" {
+		args = append(args, status)
+		conds = append(conds, fmt.Sprintf("status = $%d", len(args)))
+	}
+	if cursor != nil {
+		args = append(args, cursor.CreatedAt, cursor.ID)
+		conds = append(conds, fmt.Sprintf("(created_at, id) > ($%d::timestamptz, $%d::uuid)", len(args)-1, len(args)))
+	}
+	query := "SELECT " + exceptionSelectColumns + " FROM exceptions"
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	args = append(args, limit+1)
+	query += fmt.Sprintf(" ORDER BY created_at ASC, id ASC LIMIT $%d", len(args))
+
+	rows, err := s.DB.QueryContext(r.Context(), query, args...)
+	if err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+	defer rows.Close()
+
+	items := make([]Discrepancy, 0, limit)
+	for rows.Next() {
+		d, err := scanException(rows)
+		if err != nil {
+			writeDBError(w, r, s.serviceName(), err, "Database Error")
+			return
+		}
+		items = append(items, d)
+	}
+	if err := rows.Err(); err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+
+	var next *string
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		token := store.Cursor{CreatedAt: last.CreatedAt, ID: last.ID}.Encode()
+		next = &token
+	}
+
+	var openCount int
+	if err := s.DB.QueryRowContext(r.Context(), `
+		SELECT COUNT(*) FROM exceptions WHERE status IN ('OPEN', 'UNDER_REVIEW')
+	`).Scan(&openCount); err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(ExceptionsResponse{Items: items, NextCursor: next, OpenCount: openCount})
+}
+
+// GetExceptionHandler serves GET /api/v1/exceptions/{id}.
+func (s *Server) GetExceptionHandler(w http.ResponseWriter, r *http.Request) {
+	idStr, ok := pathUUID(w, r, "Exception")
+	if !ok {
+		return
+	}
+	if s.DB == nil {
+		WriteProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Database Error", "The request could not be processed")
+		return
+	}
+	d, err := scanException(s.DB.QueryRowContext(r.Context(),
+		"SELECT "+exceptionSelectColumns+" FROM exceptions WHERE id = $1", idStr))
+	if errors.Is(err, sql.ErrNoRows) {
+		WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Exception Not Found", fmt.Sprintf("No exception found with id %s", idStr))
+		return
+	}
+	if err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(d)
+}
+
+// ResolveExceptionHandler serves PATCH /api/v1/exceptions/{id}/resolve.
+func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r, "Exception")
+	if !ok {
+		return
+	}
+	var req ResolveExceptionRequest
+	raw, ok := decodeBody(w, r, &req)
+	if !ok {
+		return
+	}
+	targetStatus, valid := mapResolveActionToStatus(req.Action)
+	if !valid {
+		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Action",
+			"action must be one of RESOLVED, DISMISSED, ADJUSTED")
+		return
+	}
+	if !verifiedOperator(w, r, &req.OperatorUsername) || !validText(w, r, "notes", req.Notes) {
+		return
+	}
+	if req.Version != nil && *req.Version < 1 {
+		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid Version", "version must be a positive integer")
+		return
+	}
+	s.runIdempotent(w, r, "PATCH /api/v1/exceptions/"+id+"/resolve", raw, http.StatusOK,
+		func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if _, err := lockOpenException(ctx, tx, id, req.Version); err != nil {
+				return nil, err
+			}
+			var pending bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM correction_proposals WHERE exception_id = $1 AND status = 'PENDING')
+			`, id).Scan(&pending); err != nil {
+				return nil, err
+			}
+			if pending {
+				return nil, conflictError("Correction Proposal Pending",
+					fmt.Sprintf("Exception %s has a correction proposal awaiting approval. Approve or reject it first.", id))
+			}
+			var outstanding bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM reversal_approvals WHERE case_id = $1 AND status = 'APPROVED' AND expires_at > NOW())
+			`, id).Scan(&outstanding); err != nil {
+				return nil, err
+			}
+			if outstanding {
+				return nil, conflictError("Reversal Approval Outstanding",
+					fmt.Sprintf("Exception %s has an unexpired reversal approval. Revoke it or wait until it is consumed or expires.", id))
+			}
+			return updateExceptionTx(ctx, tx, id, targetStatus, &req.Notes, &req.OperatorUsername)
+		})
+}
+
+// GetAccountExceptionsHandler serves GET /api/v1/accounts/{id}/exceptions for S1-ACC.
+func (s *Server) GetAccountExceptionsHandler(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	if idStr == "" {
+		p := strings.TrimPrefix(r.URL.Path, "/api/v1/accounts/")
+		idStr = strings.TrimSuffix(p, "/exceptions")
+	}
+	accountUUID, err := uuid.Parse(idStr)
+	if err != nil {
+		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Validation Error", "Account id must be a UUID")
+		return
+	}
+	var accountExists bool
+	err = s.DB.QueryRowContext(r.Context(),
+		`SELECT EXISTS(SELECT 1 FROM bank_accounts WHERE account_id = $1)
+		 OR EXISTS(SELECT 1 FROM exceptions WHERE account_id = $1)`, accountUUID).Scan(&accountExists)
+	if err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+	if !accountExists {
+		WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Account Not Found",
+			fmt.Sprintf("Account %s was not found in bank records", accountUUID.String()))
+		return
+	}
+	rows, err := s.DB.QueryContext(r.Context(), `
+		SELECT id, reference_id, discrepancy_type, expected_amount, actual_amount, difference_amount, currency, status, created_at
+		FROM exceptions WHERE account_id = $1 ORDER BY created_at DESC
+	`, accountUUID)
+	if err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+	defer rows.Close()
+
+	items := make([]AccountExceptionItem, 0)
+	for rows.Next() {
+		var item AccountExceptionItem
+		if err := rows.Scan(&item.ID, &item.ReferenceID, &item.DiscrepancyType,
+			&item.ExpectedAmount, &item.ActualAmount, &item.Difference,
+			&item.Currency, &item.Status, &item.CreatedAt); err != nil {
+			writeDBError(w, r, s.serviceName(), err, "Database Error")
+			return
+		}
+		item.Currency = strings.TrimSpace(item.Currency)
+		item.CreatedAt = item.CreatedAt.UTC()
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		writeDBError(w, r, s.serviceName(), err, "Database Error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(items)
+}

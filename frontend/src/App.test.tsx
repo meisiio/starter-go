@@ -426,4 +426,177 @@ describe('App (component tests)', () => {
     expect(JSON.stringify({ ...sessionStorage })).not.toContain('secret-token');
     expect(window.location.href).not.toContain('secret-token');
   });
+
+  it('shows server open_count and ignores resolved items in Open Exceptions', async () => {
+    mockBackend({
+      data: {
+        items: [
+          {
+            id: 'e1',
+            transaction_reference: 'ref-open',
+            type: 'AMOUNT_MISMATCH',
+            status: 'OPEN',
+            version: 1,
+            ledger_amount: { amount: 1000, currency: 'IRR' },
+            gateway_amount: { amount: 500, currency: 'IRR' },
+            difference_amount: { amount: 500, currency: 'IRR' },
+            description: 'open',
+            created_at: '2026-12-27T08:00:00Z',
+          },
+          {
+            id: 'e2',
+            transaction_reference: 'ref-done',
+            type: 'AMOUNT_MISMATCH',
+            status: 'RESOLVED',
+            version: 2,
+            ledger_amount: { amount: 1000, currency: 'IRR' },
+            gateway_amount: { amount: 1000, currency: 'IRR' },
+            difference_amount: { amount: 0, currency: 'IRR' },
+            description: 'done',
+            created_at: '2026-12-27T09:00:00Z',
+          },
+        ],
+        next_cursor: null,
+        open_count: 7,
+      },
+      response: ok,
+    });
+
+    await renderSignedIn();
+    expect(await screen.findByText('ref-open')).toBeInTheDocument();
+    expect(screen.getByTestId('open-exceptions-count')).toHaveTextContent('7');
+  });
+
+  it('supports proposing, approving, rejecting, and executing a reversal in the case workflow panel', async () => {
+    const user = userEvent.setup();
+    const exc = {
+      id: 'e1111111-1111-1111-1111-111111111111',
+      entry_id: '0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c11',
+      transaction_reference: 'f1111111-1111-1111-1111-111111111111',
+      type: 'AMOUNT_MISMATCH',
+      status: 'UNDER_REVIEW',
+      version: 2,
+      ledger_amount: { amount: 500000, currency: 'IRR' },
+      gateway_amount: { amount: 0, currency: 'IRR' },
+      difference_amount: { amount: 500000, currency: 'IRR' },
+      description: 'mismatch',
+      created_at: '2026-12-27T08:00:00Z',
+    };
+    const pendingProp = {
+      id: 'p-1',
+      exception_id: exc.id,
+      action_type: 'LEDGER_REVERSAL',
+      amount: { amount: 500000, currency: 'IRR' },
+      reason: 'duplicate posting',
+      status: 'PENDING',
+      proposed_by: 'ali',
+      created_at: '2026-12-27T08:05:00Z',
+      entry_id: exc.entry_id,
+      approval_id: null,
+    };
+    const approvedProp = {
+      ...pendingProp,
+      status: 'APPROVED',
+      decided_by: 'sara',
+      approval_id: 'a-1',
+    };
+
+    let stage = 0;
+    get.mockImplementation(async (path: string) => {
+      if (path === '/health') return { data: { status: 'ok', service: 'S6-RCN', version: '1.0.0', timestamp: '2026-12-27T10:00:00Z' }, response: ok };
+      if (path === '/ready') return { data: { status: 'ready', service: 'S6-RCN', database: 'connected', timestamp: '2026-12-27T10:00:00Z' }, response: ok };
+      if (path === '/api/v1/exceptions') return { data: { items: [exc], next_cursor: null, open_count: 1 }, response: ok };
+      if (path === '/api/v1/exceptions/{id}/correction-proposals') {
+        return { data: { items: stage === 0 ? [] : stage === 1 ? [pendingProp] : [approvedProp], next_cursor: null }, response: ok };
+      }
+      return { data: { items: [] }, response: ok };
+    });
+
+    post.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/exceptions/{id}/correction-proposals') {
+        stage = 1;
+        return { data: pendingProp, response: { ok: true, status: 201, statusText: 'Created' } };
+      }
+      if (path === '/api/v1/correction-proposals/{id}/approve') {
+        stage = 2;
+        return { data: approvedProp, response: ok };
+      }
+      if (path === '/api/v1/approvals/{id}/execute') {
+        return { data: { reversal_entry_id: 'rev-1' }, response: { ok: true, status: 201, statusText: 'Created' } };
+      }
+      return { data: {}, response: ok };
+    });
+
+    await renderSignedIn();
+    await user.click(await screen.findByRole('button', { name: /^proposals$/i }));
+    await user.type(screen.getByLabelText(/proposal reason/i), 'duplicate posting');
+    await user.click(screen.getByRole('button', { name: /submit proposal/i }));
+
+    expect(post).toHaveBeenCalledWith('/api/v1/exceptions/{id}/correction-proposals', expect.objectContaining({
+      headers: { Authorization: 'Bearer test-operator' },
+      params: expect.objectContaining({ path: { id: exc.id } }),
+      body: expect.objectContaining({
+        action_type: 'LEDGER_REVERSAL',
+        amount: { amount: 500000, currency: 'IRR' },
+        reason: 'duplicate posting',
+      }),
+    }));
+
+    expect(await screen.findByRole('button', { name: /^approve$/i })).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/decision notes/i), 'verified by second operator');
+    await user.click(screen.getByRole('button', { name: /^approve$/i }));
+
+    expect(await screen.findByRole('button', { name: /execute reversal/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /execute reversal/i }));
+
+    expect(post).toHaveBeenCalledWith('/api/v1/approvals/{id}/execute', expect.objectContaining({
+      headers: { Authorization: 'Bearer test-operator' },
+      params: expect.objectContaining({ path: { id: 'a-1' }, header: expect.objectContaining({ 'Idempotency-Key': expect.any(String) }) }),
+    }));
+    expect(await screen.findByTestId('workflow-notice')).toHaveTextContent(/RESOLVED/i);
+  });
+
+  it('displays 403 problem details when self-approval is rejected', async () => {
+    const user = userEvent.setup();
+    const exc = {
+      id: 'e1111111-1111-1111-1111-111111111111',
+      transaction_reference: 'ref-403',
+      type: 'AMOUNT_MISMATCH',
+      status: 'UNDER_REVIEW',
+      version: 2,
+      ledger_amount: { amount: 500000, currency: 'IRR' },
+      gateway_amount: { amount: 0, currency: 'IRR' },
+      difference_amount: { amount: 500000, currency: 'IRR' },
+      description: 'mismatch',
+      created_at: '2026-12-27T08:00:00Z',
+    };
+    const pendingProp = {
+      id: 'p-403',
+      exception_id: exc.id,
+      action_type: 'LEDGER_ADJUSTMENT',
+      amount: { amount: 500000, currency: 'IRR' },
+      reason: 'fee',
+      status: 'PENDING',
+      proposed_by: 'ali',
+      created_at: '2026-12-27T08:05:00Z',
+    };
+    get.mockImplementation(async (path: string) => {
+      if (path === '/health') return { data: { status: 'ok', service: 'S6-RCN', version: '1.0.0', timestamp: '2026-12-27T10:00:00Z' }, response: ok };
+      if (path === '/ready') return { data: { status: 'ready', service: 'S6-RCN', database: 'connected', timestamp: '2026-12-27T10:00:00Z' }, response: ok };
+      if (path === '/api/v1/exceptions') return { data: { items: [exc], next_cursor: null, open_count: 1 }, response: ok };
+      if (path === '/api/v1/exceptions/{id}/correction-proposals') return { data: { items: [pendingProp], next_cursor: null }, response: ok };
+      return { data: { items: [] }, response: ok };
+    });
+    post.mockResolvedValue({
+      error: { title: 'Self Approval Not Allowed', status: 403, code: 'FORBIDDEN', detail: 'A correction proposal must be approved by an operator other than its author' },
+      response: { ok: false, status: 403, statusText: 'Forbidden' },
+    });
+
+    await renderSignedIn();
+    await user.click(await screen.findByRole('button', { name: /^proposals$/i }));
+    await user.type(screen.getByLabelText(/decision notes/i), 'trying self-approve');
+    await user.click(await screen.findByRole('button', { name: /^approve$/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/other than its author/i);
+  });
 });

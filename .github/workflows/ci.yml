@@ -44,7 +44,7 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Apply schema and run tests
+      - name: Run unit, integration, and concurrency tests against fresh DB (versioned migrations)
         env:
           DATABASE_URL: postgres://labbank:password@localhost:5432/labbank_test?sslmode=disable
           TEST_DATABASE_URL: postgres://labbank:password@localhost:5432/labbank_test?sslmode=disable
@@ -54,19 +54,25 @@ jobs:
           DB_PASSWORD: password
           DB_NAME: labbank_test
         run: |
-          if [ -f scripts/schema_and_seed.sql ]; then
-            psql "$DATABASE_URL" -f scripts/schema_and_seed.sql
-          fi
           go test -v -race ./...
           go test -v -race -run TestConcurrent -count=10 ./...
 
   contract-test:
     runs-on: ubuntu-latest
     steps:
-      - name: Skip contract test when provider is unavailable
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run OpenAPI and real-shape neighbor contract tests
         run: |
-          echo "Provider from Session 5 is unavailable; skipping contract test."
-          exit 0
+          go test -v -race -tags openapi -run TestOpenAPI ./...
+          go test -v -race -run TestContract ./...
 
   frontend:
     runs-on: ubuntu-latest
