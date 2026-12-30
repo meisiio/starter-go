@@ -1003,7 +1003,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description List of exceptions recorded for the account, newest first (plain array) */
+            /** @description List of exceptions recorded for the account, newest first (plain array, empty when there are none) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1023,15 +1023,6 @@ export interface operations {
             };
             401: components["responses"]["Error401"];
             403: components["responses"]["Error403"];
-            /** @description Account not found or has no recorded record */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
             /** @description Internal server error */
             500: {
                 headers: {

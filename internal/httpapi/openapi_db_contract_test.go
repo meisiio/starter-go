@@ -17,7 +17,7 @@ func TestOpenAPIAccountExceptionsSuccessMatchesContract(t *testing.T) {
 	checkAgainstSpec(t, router, http.MethodGet, "/api/v1/accounts/"+seedAccountID+"/exceptions")
 }
 
-func TestOpenAPIAccountNotFoundMatchesContract(t *testing.T) {
+func TestOpenAPIUnknownAccountReturnsEmptyListMatchesContract(t *testing.T) {
 	_, router := seededServer(t)
 	checkAgainstSpec(t, router, http.MethodGet, "/api/v1/accounts/00000000-0000-0000-0000-000000000000/exceptions")
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"example.com/softwarelab/starter/internal/clients"
+	"example.com/softwarelab/starter/internal/domain"
 )
 
 // A transfer created hours before the window but posted inside it is not MISSING_IN_PAYMENT.
@@ -88,4 +89,34 @@ func TestReversalAndAdjustmentGuards(t *testing.T) {
 	wantStatus(t, approve(propose("LEDGER_ADJUSTMENT", 500000, "fee", "")), http.StatusOK)
 	wantStatus(t, call(h, "PATCH", "/api/v1/exceptions/"+openSeedID+"/resolve", "",
 		`{"action":"RESOLVED","notes":"done","operator_username":"ali","posting_reference":"abc"}`), http.StatusConflict)
+}
+
+// S5 has no report for old days: only a 404 on a window date may degrade the run.
+func TestRunToleratesMissingLookbackReports(t *testing.T) {
+	srv, h := seededServer(t)
+	srv.Cfg.LookbackHours = 72
+	to := time.Now().UTC()
+	from := to.Add(-2 * time.Hour)
+	var oldest string
+	s5 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("date") < oldest {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"transactions":[]}`)
+	}))
+	defer s5.Close()
+	srv.S5Client = clients.NewS5Client(clients.S5ClientConfig{BaseURL: s5.URL})
+
+	run := func(cutoff time.Time, want string) {
+		oldest = domain.TehranBusinessDates(cutoff, cutoff)[0]
+		body := fmt.Sprintf(`{"scope":"ALL","from_time":%q,"to_time":%q}`, from.Format(time.RFC3339), to.Format(time.RFC3339))
+		rec := doJSONPost(h, "/api/v1/reconciliation-runs", body, nil)
+		wantStatus(t, rec, http.StatusCreated)
+		if got := jsonField(t, rec, "status"); got != want {
+			t.Fatalf("status = %s, want %s", got, want)
+		}
+	}
+	run(from.Add(-15*time.Minute), "COMPLETED")
+	run(to.Add(48*time.Hour), "PARTIAL")
 }

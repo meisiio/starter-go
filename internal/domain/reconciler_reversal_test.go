@@ -35,3 +35,28 @@ func TestReconcileReversalsAndMissingS3(t *testing.T) {
 		t.Errorf("settled in S3 but reversed in S2 must conflict, got %+v", got)
 	}
 }
+
+func TestReconcileReversedPostingIsNeverReconciled(t *testing.T) {
+	now := time.Now().UTC()
+	at := now.Add(-2 * time.Hour)
+	ref := "11111111-1111-1111-1111-111111111111"
+	opts := ReconcileOptions{FromTime: now.Add(-24 * time.Hour), ToTime: now, Now: now}
+	post := clients.JournalEntryDto{ID: "a", EntryType: "TRANSFER_INTERNAL", ReferenceID: &ref, TotalAmount: 100, PostedAt: at}
+	flagged := post
+	flagged.IsReversed = true
+	unlinked := clients.JournalEntryDto{ID: "r", EntryType: "REVERSAL", ReferenceID: &ref, TotalAmount: 100, PostedAt: at}
+
+	for name, entries := range map[string][]clients.JournalEntryDto{
+		"flagged": {flagged}, "unlinked reversal": {post, unlinked},
+	} {
+		for status, conflicts := range map[string]int{"SETTLED": 1, "PENDING": 0, "COMPENSATING": 0, "FAILED": 0} {
+			transfers := []clients.TransferDto{{ID: ref, Status: status, IsInternal: true,
+				Amount: clients.Money{Amount: 100}, CreatedAt: at}}
+			got := ReconcileRecords(entries, true, transfers, true, nil, true, opts)
+			if got.DiscrepancyCount != conflicts || got.MatchedCount != 0 ||
+				got.TotalAmountReconciled != 0 || len(got.MatchedReferences) != 0 {
+				t.Errorf("%s / %s: %+v", name, status, got)
+			}
+		}
+	}
+}

@@ -16,6 +16,9 @@ services:
       S5_SETTLEMENT_BASE_URL: http://neighbours:9000
       PPROF_ADDR: 0.0.0.0:6060
       NIGHTLY_RECONCILIATION_ENABLED: "false"
+      # No broker in perf runs, and the stub data needs no lookback.
+      RABBITMQ_URL: ""
+      RECONCILIATION_LOOKBACK_HOURS: "0"
     ports:
       - "127.0.0.1:6060:6060"
     depends_on:

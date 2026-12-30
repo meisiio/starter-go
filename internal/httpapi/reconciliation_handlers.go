@@ -50,11 +50,17 @@ type ReconciliationJob struct {
 	ErrorMessage          *string       `json:"error_message,omitempty"`
 }
 
-func fetchSettlementReports(ctx context.Context, c *clients.S5Client, dates []string) (*clients.SettlementReportResponse, error) {
+// fetchSettlementReports merges the daily reports. A 404 on an optional (lookback only)
+// date means S5 has no report for that day.
+func fetchSettlementReports(ctx context.Context, c *clients.S5Client, dates []string, optional map[string]bool) (*clients.SettlementReportResponse, error) {
 	merged := &clients.SettlementReportResponse{}
 	for _, date := range dates {
 		rep, err := c.FetchSettlementReport(ctx, date)
 		if err != nil {
+			var pe *clients.ProblemError
+			if optional[date] && errors.As(err, &pe) && pe.StatusCode == http.StatusNotFound {
+				continue
+			}
 			return nil, err
 		}
 		merged.Transactions = append(merged.Transactions, rep.Transactions...)
@@ -115,9 +121,14 @@ func (s *Server) ExecuteReconciliationRun(
 	if len(reportDates) > domain.MaxReconciliationDays+2 {
 		reportDates = reportDates[:domain.MaxReconciliationDays+2]
 	}
+	optionalDates := make(map[string]bool)
 	if lookback > 0 {
 		// Older report items are kept below only when S2 posted them inside the window.
-		reportDates = append(domain.TehranBusinessDates(fromTime.Add(-lookback), fromTime), reportDates...)
+		older := domain.TehranBusinessDates(fromTime.Add(-lookback), fromTime)
+		for _, date := range older {
+			optionalDates[date] = !slices.Contains(reportDates, date)
+		}
+		reportDates = append(older, reportDates...)
 		slices.Sort(reportDates)
 		reportDates = slices.Compact(reportDates)
 	}
@@ -153,7 +164,7 @@ func (s *Server) ExecuteReconciliationRun(
 	if needS5 {
 		wg.Go(func() {
 			start := time.Now()
-			settlement, s5Err = fetchSettlementReports(ctx, s.S5Client, reportDates)
+			settlement, s5Err = fetchSettlementReports(ctx, s.S5Client, reportDates, optionalDates)
 			s5Took = time.Since(start)
 		})
 	}

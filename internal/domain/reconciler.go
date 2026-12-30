@@ -254,7 +254,7 @@ func ReconcileRecords(
 	}
 	isReversed := func(e clients.JournalEntryDto) bool { return e.IsReversed || reversedIDs[e.ID] }
 	// REVERSAL entries that do not name their original reverse the whole reference.
-	unlinkedReversal := make(map[string]bool)
+	unlinkedReversal := make(map[string]map[string]bool) // ref -> reversal entry ids
 	type postingKey struct{ ref, entryType string }
 	postings := make(map[postingKey][]clients.JournalEntryDto)
 	seenEntryIDs := make(map[string]bool, len(entries))
@@ -269,7 +269,10 @@ func ReconcileRecords(
 			ref = *e.ReferenceID
 		}
 		if e.EntryType == "REVERSAL" && e.ReversesEntryID == nil {
-			unlinkedReversal[ref] = true
+			if unlinkedReversal[ref] == nil {
+				unlinkedReversal[ref] = make(map[string]bool)
+			}
+			unlinkedReversal[ref][e.ID] = true
 		}
 		if !isTransferEntry(e.EntryType) {
 			continue
@@ -295,10 +298,27 @@ func ReconcileRecords(
 		}
 	}
 
-	// True when no live posting is left for the reference.
+	// True when no live posting is left for the reference: every posting is reversed by
+	// link or flag, or there are at least as many unlinked reversals as live postings.
 	fullyReversed := func(ref string) bool {
 		e, ok := ledgerByRef[ref]
-		return unlinkedReversal[ref] || (ok && isReversed(e))
+		if ok && isReversed(e) {
+			return true
+		}
+		n := len(unlinkedReversal[ref])
+		if n == 0 {
+			return false
+		}
+		live := make(map[string]bool)
+		for k, list := range postings {
+			if k.ref != ref {
+				continue
+			}
+			for _, p := range list {
+				live[p.ID] = true
+			}
+		}
+		return n >= len(live)
 	}
 
 	suspect := make(map[string]bool)
@@ -408,9 +428,9 @@ func ReconcileRecords(
 			if acct == nil {
 				acct = OptionalUUID(tr.SourceAccountID)
 			}
-			switch classifyS3Status(tr.Status) {
-			case statusSettled:
-				if isReversed(entry) {
+			if fullyReversed(ref) {
+				// The money is back: only a transfer S3 still calls settled conflicts.
+				if classifyS3Status(tr.Status) == statusSettled {
 					suspect[ref] = true
 					addDiscrepancy(DetectedDiscrepancy{
 						AccountID:        acct,
@@ -422,7 +442,12 @@ func ReconcileRecords(
 						Currency:         currencyOrIRR(tr.Amount.Currency),
 						Description:      fmt.Sprintf("Transfer %s is %s in S3 payment but its S2 ledger posting was reversed", ref, tr.Status),
 					})
-				} else if entry.TotalAmount != tr.Amount.Amount {
+				}
+				continue
+			}
+			switch classifyS3Status(tr.Status) {
+			case statusSettled:
+				if entry.TotalAmount != tr.Amount.Amount {
 					suspect[ref] = true
 					addDiscrepancy(DetectedDiscrepancy{
 						AccountID:        acct,
@@ -437,20 +462,18 @@ func ReconcileRecords(
 					})
 				}
 			case statusFailed:
-				if !fullyReversed(ref) {
-					suspect[ref] = true
-					addDiscrepancy(DetectedDiscrepancy{
-						AccountID:        acct,
-						ReferenceID:      DeterministicUUID(ref),
-						EntryID:          &entryID,
-						DiscrepancyType:  DiscStatusConflict,
-						ExpectedAmount:   0,
-						ActualAmount:     entry.TotalAmount,
-						DifferenceAmount: -entry.TotalAmount,
-						Currency:         "IRR",
-						Description:      fmt.Sprintf("Transfer %s is %s in S3 payment but posted in S2 ledger (%d IRR)", ref, tr.Status, entry.TotalAmount),
-					})
-				}
+				suspect[ref] = true
+				addDiscrepancy(DetectedDiscrepancy{
+					AccountID:        acct,
+					ReferenceID:      DeterministicUUID(ref),
+					EntryID:          &entryID,
+					DiscrepancyType:  DiscStatusConflict,
+					ExpectedAmount:   0,
+					ActualAmount:     entry.TotalAmount,
+					DifferenceAmount: -entry.TotalAmount,
+					Currency:         "IRR",
+					Description:      fmt.Sprintf("Transfer %s is %s in S3 payment but posted in S2 ledger (%d IRR)", ref, tr.Status, entry.TotalAmount),
+				})
 			case statusPending:
 				if isWithinGrace(entry.PostedAt, opts) {
 					markDeferred(ref)
@@ -582,7 +605,7 @@ func ReconcileRecords(
 			if acct == nil {
 				acct = OptionalUUID(stlTx.AccountID)
 			}
-			if isReversed(entry) {
+			if fullyReversed(ref) {
 				if classifyS5Status(stlTx.Status) == statusSettled {
 					suspect[ref] = true
 					addDiscrepancy(DetectedDiscrepancy{
@@ -720,7 +743,9 @@ func ReconcileRecords(
 				continue
 			}
 			outcome.TotalChecked++
-			if !suspect[ref] {
+			// A reversed posting moved no money, so it is neither reconciled nor a reference
+			// that may auto-resolve an exception.
+			if !suspect[ref] && !fullyReversed(ref) {
 				outcome.MatchedCount++
 				outcome.TotalAmountReconciled += entry.TotalAmount
 				outcome.MatchedReferences = append(outcome.MatchedReferences, DeterministicUUID(ref))
