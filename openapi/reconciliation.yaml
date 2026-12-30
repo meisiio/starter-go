@@ -217,7 +217,7 @@ paths:
         '403':
           $ref: '#/components/responses/Error403'
         '200':
-          description: List of exceptions recorded for the account, newest first (plain array)
+          description: List of exceptions recorded for the account, newest first (plain array, empty when there are none)
           content:
             application/json:
               schema:
@@ -226,12 +226,6 @@ paths:
                   $ref: '#/components/schemas/AccountExceptionItem'
         '400':
           description: Invalid account UUID format or invalid query parameter
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: Account not found or has no recorded record
           content:
             application/problem+json:
               schema:

@@ -44,6 +44,8 @@ type Config struct {
 	ApprovalTTLMinutes   int
 	GracePeriodMinutes   int
 	StaleTransferMinutes int
+	LookbackHours        int
+	ReverseTimeoutMs     int
 	NightlyEnabled       bool
 	NightlyHourTehran    int
 	NightlyMinuteTehran  int
@@ -200,6 +202,8 @@ func Load() Config {
 		ApprovalTTLMinutes:   EnvInt("APPROVAL_TTL_MINUTES", 30),
 		GracePeriodMinutes:   EnvIntAllowZero("RECONCILIATION_GRACE_MINUTES", 15),
 		StaleTransferMinutes: EnvIntAllowZero("STALE_TRANSFER_THRESHOLD_MINUTES", 120),
+		LookbackHours:        EnvIntAllowZero("RECONCILIATION_LOOKBACK_HOURS", 72),
+		ReverseTimeoutMs:     EnvInt("LEDGER_REVERSE_TIMEOUT_MS", 6000),
 		NightlyEnabled:       EnvBool("NIGHTLY_RECONCILIATION_ENABLED", true),
 		NightlyHourTehran:    EnvIntAllowZero("NIGHTLY_RECONCILIATION_HOUR_TEHRAN", 0) % 24,
 		NightlyMinuteTehran:  EnvIntAllowZero("NIGHTLY_RECONCILIATION_MINUTE_TEHRAN", 15) % 60,

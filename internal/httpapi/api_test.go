@@ -137,7 +137,7 @@ func TestAPIDBExceptionsOpenCountPaginationAndAccountEndpoint(t *testing.T) {
 	if strings.TrimSpace(rEmpty.Body.String()) != "[]" {
 		t.Fatalf("want [], got %s", rEmpty.Body.String())
 	}
-	assertProblem(t, doReq(h, http.MethodGet, "/api/v1/accounts/"+uuid.NewString()+"/exceptions", nil), 404, "NOT_FOUND")
+	wantStatus(t, doReq(h, http.MethodGet, "/api/v1/accounts/"+uuid.NewString()+"/exceptions", nil), 200)
 }
 
 func TestAPIReopenResolvedDiscrepancyAndAutoCloseMissingInSettlement(t *testing.T) {

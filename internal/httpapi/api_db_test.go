@@ -36,9 +36,13 @@ func TestAPIListExceptionsEmptyResultIsEmptyArrayNotNull(t *testing.T) {
 	}
 }
 
-func TestAPIAccountExceptionsUnknownAccountReturns404(t *testing.T) {
+func TestAPIAccountExceptionsUnknownAccountReturnsEmptyArray(t *testing.T) {
 	_, router := seededServer(t)
-	assertProblem(t, doReq(router, http.MethodGet, "/api/v1/accounts/"+uuid.NewString()+"/exceptions", nil), http.StatusNotFound, "NOT_FOUND")
+	rec := doReq(router, http.MethodGet, "/api/v1/accounts/"+uuid.NewString()+"/exceptions", nil)
+	wantStatus(t, rec, http.StatusOK)
+	if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
+		t.Fatalf("body = %s, want []", got)
+	}
 }
 
 func TestAPIAccountExceptionsSeededAccountReturnsItems(t *testing.T) {
