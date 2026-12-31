@@ -18,11 +18,13 @@ const DefaultS2BaseURL = "http://localhost:8082"
 
 // S2ClientConfig holds configuration for the S2 Ledger client.
 type S2ClientConfig struct {
-	BaseURL      string
-	Timeout      time.Duration
-	Retry        RetryPolicy
-	ReadToken    string // Bearer token with ledger.read scope for GET endpoints
-	ReverseToken string // Bearer token with ledger.reverse scope for POST /reverse
+	BaseURL string
+	Timeout time.Duration
+	// ReverseTimeout is longer: S2 calls S6 back to consume the approval. Zero means Timeout.
+	ReverseTimeout time.Duration
+	Retry          RetryPolicy
+	ReadToken      string // Bearer token with ledger.read scope for GET endpoints
+	ReverseToken   string // Bearer token with ledger.reverse scope for POST /reverse
 }
 
 // LoadS2Config loads S2 client settings from environment variables.
@@ -61,6 +63,7 @@ func LoadS2Config() S2ClientConfig {
 type S2Client struct {
 	baseURL      string
 	httpClient   *http.Client
+	reverseHTTP  *http.Client
 	retry        RetryPolicy
 	readToken    string
 	reverseToken string
@@ -80,7 +83,12 @@ func NewS2Client(cfg S2ClientConfig) *S2Client {
 	if reverseToken == "" {
 		reverseToken = readToken
 	}
+	reverseTimeout := cfg.ReverseTimeout
+	if reverseTimeout <= 0 {
+		reverseTimeout = timeout
+	}
 	return &S2Client{
+		reverseHTTP:  NewPooledHTTPClient(reverseTimeout),
 		baseURL:      strings.TrimRight(cfg.BaseURL, "/"),
 		httpClient:   NewPooledHTTPClient(timeout),
 		retry:        normalizeRetryPolicy(cfg.Retry),
@@ -372,7 +380,7 @@ func (c *S2Client) ReverseEntry(ctx context.Context, idempotencyKey, entryID str
 	if err != nil {
 		return 0, nil, err
 	}
-	return ResilientDo(ctx, c.httpClient, "S2-LDG", c.retry, func() (*http.Request, error) {
+	return ResilientDo(ctx, c.reverseHTTP, "S2-LDG", c.retry, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err

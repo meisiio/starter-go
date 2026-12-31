@@ -65,8 +65,8 @@ func TestMigrationsFreshDBHasNoSeedDataAndIsIdempotent(t *testing.T) {
 		}
 	}
 	var migCount int
-	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil || migCount != 6 {
-		t.Fatalf("schema_migrations count = %d err=%v, want 6", migCount, err)
+	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil || migCount != 7 {
+		t.Fatalf("schema_migrations count = %d err=%v, want 7", migCount, err)
 	}
 	// Re-running is a no-op.
 	if err := Run(ctx, db); err != nil {

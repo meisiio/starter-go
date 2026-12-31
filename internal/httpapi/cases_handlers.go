@@ -9,12 +9,16 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"example.com/softwarelab/starter/internal/auth"
 	"example.com/softwarelab/starter/internal/clients"
 	"example.com/softwarelab/starter/internal/store"
 	"github.com/google/uuid"
 )
+
+// S2 rejects longer reversal reasons; it counts UTF-16 code units.
+const maxReversalReasonLength = 300
 
 var validCorrectionActions = map[string]bool{
 	"LEDGER_ADJUSTMENT":    true,
@@ -305,6 +309,8 @@ func (s *Server) CreateProposalHandler(w http.ResponseWriter, r *http.Request) {
 		invalid = `amount is required as {"amount": <positive integer>, "currency": "IRR"}`
 	case strings.TrimSpace(req.Reason) == "" || len([]rune(req.Reason)) > MaxTextLength || strings.ContainsRune(req.Reason, 0):
 		invalid = "reason is required: at most 2000 characters, no NUL character"
+	case req.ActionType == "LEDGER_REVERSAL" && len(utf16.Encode([]rune(req.Reason))) > maxReversalReasonLength:
+		invalid = "reason of a LEDGER_REVERSAL is at most 300 characters (S2 limit)"
 	}
 	if req.EntryID != nil {
 		u, err := uuid.Parse(*req.EntryID)

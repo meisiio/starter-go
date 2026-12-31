@@ -48,10 +48,12 @@ func main() {
 	defer db.Close()
 
 	s2Client := clients.NewS2Client(clients.S2ClientConfig{
-		BaseURL:      cfg.S2BaseURL,
-		Timeout:      time.Duration(cfg.LedgerTimeoutMs) * time.Millisecond,
-		ReadToken:    cfg.S2ServiceToken,
-		ReverseToken: cfg.S2ReverseToken,
+		BaseURL:   cfg.S2BaseURL,
+		Timeout:   time.Duration(cfg.LedgerTimeoutMs) * time.Millisecond,
+		ReadToken: cfg.S2ServiceToken,
+
+		ReverseTimeout: time.Duration(cfg.ReverseTimeoutMs) * time.Millisecond,
+		ReverseToken:   cfg.S2ReverseToken,
 	})
 	s3Client := clients.NewS3Client(clients.S3ClientConfig{
 		BaseURL: cfg.S3BaseURL,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -49,11 +50,17 @@ type ReconciliationJob struct {
 	ErrorMessage          *string       `json:"error_message,omitempty"`
 }
 
-func fetchSettlementReports(ctx context.Context, c *clients.S5Client, dates []string) (*clients.SettlementReportResponse, error) {
+// fetchSettlementReports merges the daily reports. A 404 on an optional (lookback only)
+// date means S5 has no report for that day.
+func fetchSettlementReports(ctx context.Context, c *clients.S5Client, dates []string, optional map[string]bool) (*clients.SettlementReportResponse, error) {
 	merged := &clients.SettlementReportResponse{}
 	for _, date := range dates {
 		rep, err := c.FetchSettlementReport(ctx, date)
 		if err != nil {
+			var pe *clients.ProblemError
+			if optional[date] && errors.As(err, &pe) && pe.StatusCode == http.StatusNotFound {
+				continue
+			}
 			return nil, err
 		}
 		merged.Transactions = append(merged.Transactions, rep.Transactions...)
@@ -101,7 +108,10 @@ func (s *Server) ExecuteReconciliationRun(
 
 	now := time.Now().UTC()
 	grace := s.gracePeriod()
-	s3Lookback := grace
+	// A transfer can be posted long after it was created (PAYA cycles, manual review),
+	// so S3 transfers and S5 reports are read further back than the run window.
+	lookback := time.Duration(max(s.Cfg.LookbackHours, 0)) * time.Hour
+	s3Lookback := max(grace, lookback)
 	if stale := s.staleThreshold(); stale > s3Lookback {
 		s3Lookback = stale
 	}
@@ -110,6 +120,17 @@ func (s *Server) ExecuteReconciliationRun(
 	reportDates := domain.TehranBusinessDates(fromTime.Add(-grace), toTime.Add(grace))
 	if len(reportDates) > domain.MaxReconciliationDays+2 {
 		reportDates = reportDates[:domain.MaxReconciliationDays+2]
+	}
+	optionalDates := make(map[string]bool)
+	if lookback > 0 {
+		// Older report items are kept below only when S2 posted them inside the window.
+		older := domain.TehranBusinessDates(fromTime.Add(-lookback), fromTime)
+		for _, date := range older {
+			optionalDates[date] = !slices.Contains(reportDates, date)
+		}
+		reportDates = append(older, reportDates...)
+		slices.Sort(reportDates)
+		reportDates = slices.Compact(reportDates)
 	}
 	businessDate := domain.TehranBusinessDates(fromTime, toTime)[0]
 
@@ -143,7 +164,7 @@ func (s *Server) ExecuteReconciliationRun(
 	if needS5 {
 		wg.Go(func() {
 			start := time.Now()
-			settlement, s5Err = fetchSettlementReports(ctx, s.S5Client, reportDates)
+			settlement, s5Err = fetchSettlementReports(ctx, s.S5Client, reportDates, optionalDates)
 			s5Took = time.Since(start)
 		})
 	}
@@ -290,7 +311,7 @@ func (s *Server) ExecuteReconciliationRun(
 			err := tx.QueryRowContext(txCtx, `
 				INSERT INTO exceptions
 					(id, job_id, account_id, reference_id, entry_id, discrepancy_type,
-					 expected_amount, actual_amount, difference_amount, currency, status, resolution_notes, version, created_at, updated_at)
+					 expected_amount, actual_amount, difference_amount, currency, status, description, version, created_at, updated_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'OPEN', $11, 1, $12, $12)
 				ON CONFLICT (reference_id, discrepancy_type) WHERE status IN ('OPEN', 'UNDER_REVIEW') DO NOTHING
 				RETURNING id::text

@@ -12,6 +12,8 @@ import (
 
 	"example.com/softwarelab/starter/internal/auth"
 	"example.com/softwarelab/starter/internal/clients"
+	"example.com/softwarelab/starter/internal/domain"
+	"example.com/softwarelab/starter/internal/logging"
 	"example.com/softwarelab/starter/internal/store"
 	"github.com/google/uuid"
 )
@@ -64,11 +66,13 @@ func (s *Server) verifyReversalAgainstLedger(w http.ResponseWriter, r *http.Requ
 		return true
 	}
 	var action, status string
-	var entryID sql.NullString
+	var entryID, caseEntryID sql.NullString
+	var caseRef string
 	var amount int64
 	err := s.DB.QueryRowContext(r.Context(),
-		`SELECT action_type, status, entry_id::text, amount FROM correction_proposals WHERE id = $1`, proposalID).
-		Scan(&action, &status, &entryID, &amount)
+		`SELECT p.action_type, p.status, p.entry_id::text, p.amount, e.reference_id::text, e.entry_id::text
+		 FROM correction_proposals p JOIN exceptions e ON e.id = p.exception_id WHERE p.id = $1`, proposalID).
+		Scan(&action, &status, &entryID, &amount, &caseRef, &caseEntryID)
 	if err != nil || action != "LEDGER_REVERSAL" || status != "PENDING" || !entryID.Valid {
 		return true
 	}
@@ -86,6 +90,15 @@ func (s *Server) verifyReversalAgainstLedger(w http.ResponseWriter, r *http.Requ
 			return false
 		}
 		writeUpstreamError(w, r, s.serviceName(), "S2-LDG", err)
+		return false
+	}
+	entryRef := entryID.String
+	if entry.ReferenceID != nil && *entry.ReferenceID != "" {
+		entryRef = *entry.ReferenceID
+	}
+	if entryID.String != caseEntryID.String && domain.DeterministicUUID(entryRef) != caseRef {
+		WriteProblem(w, r, http.StatusConflict, "CONFLICT", "Unrelated Ledger Entry",
+			fmt.Sprintf("Ledger entry %s does not belong to the reference of this exception; no approval was issued", entryID.String))
 		return false
 	}
 	if got := entry.DebitTotal(); got != amount {
@@ -251,6 +264,9 @@ func (s *Server) RevokeApprovalHandler(w http.ResponseWriter, r *http.Request) {
 		})
 }
 
+// reversalWriteTimeout covers the S2 retries of one reversal.
+const reversalWriteTimeout = 45 * time.Second
+
 // ExecuteApprovalHandler asks S2 to post the reversal and marks the exception RESOLVED only after S2 succeeds.
 func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathUUID(w, r, "Approval")
@@ -290,7 +306,10 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 		WriteProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Service Unavailable", "S2 ledger client is not configured")
 		return
 	}
-	status, body, err := s.S2Client.ReverseEntry(r.Context(), key, a.EntryID,
+	// Once S2 is asked to move money, a client disconnect must not stop us from closing the case.
+	ctx := context.WithoutCancel(r.Context())
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(reversalWriteTimeout))
+	status, body, err := s.S2Client.ReverseEntry(ctx, key, a.EntryID,
 		clients.ReverseRequest{Reason: reason, CaseID: a.CaseID, ApprovalID: a.ApprovalID, EntryID: a.EntryID, Amount: a.Amount})
 	if err != nil {
 		var pe *clients.S2ProblemError
@@ -320,7 +339,9 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 				note = fmt.Sprintf("Reversal posted in S2 (entry_id=%s, approval=%s)", parsed.EntryID, a.ApprovalID)
 			}
 		}
-		_, _ = s.DB.ExecContext(r.Context(), `
+		dbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := s.DB.ExecContext(dbCtx, `
 			UPDATE exceptions
 			SET status = 'RESOLVED',
 			    resolution_notes = $2,
@@ -328,7 +349,13 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 			    version = version + 1,
 			    updated_at = NOW()
 			WHERE id = $1 AND status IN ('OPEN', 'UNDER_REVIEW')
-		`, a.CaseID, note, actor)
+		`, a.CaseID, note, actor); err != nil {
+			logging.LogJSON("ERROR", s.serviceName(), correlationID(r), "reversal posted but case not closed",
+				map[string]any{"approval_id": a.ApprovalID, "case_id": a.CaseID, "error": err.Error()})
+			WriteProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Case Not Closed",
+				"S2 posted the reversal but the case could not be closed. Retry with the same Idempotency-Key.")
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

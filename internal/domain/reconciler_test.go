@@ -218,8 +218,8 @@ func TestReconcileDuplicateEntryAndReversal(t *testing.T) {
 	first := clients.JournalEntryDto{ID: orig, ReferenceID: strPtr(ref), EntryType: "TRANSFER_INTERNAL", TotalAmount: 100}
 	rev := clients.JournalEntryDto{ID: "rev1", ReferenceID: strPtr(ref), EntryType: "REVERSAL", TotalAmount: 100}
 	out2 := ReconcileRecords([]clients.JournalEntryDto{first, first, rev}, true, tr, true, &clients.SettlementReportResponse{}, true, ReconcileOptions{Scope: ScopeAll})
-	if out2.DiscrepancyCount != 0 {
-		t.Fatalf("repeated row + reversal must not flag duplicate, got %+v", out2.Discrepancies)
+	if out2.DiscrepancyCount != 1 || out2.Discrepancies[0].DiscrepancyType != DiscStatusConflict {
+		t.Fatalf("repeated row + reversal: want only STATUS_CONFLICT (S3 still SETTLED), got %+v", out2.Discrepancies)
 	}
 }
 

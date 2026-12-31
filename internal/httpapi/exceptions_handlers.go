@@ -99,12 +99,13 @@ func scanException(row interface{ Scan(...any) error }) (Discrepancy, error) {
 		d                    Discrepancy
 		acctID, entryID      sql.NullString
 		dbType, currency     string
+		description          sql.NullString
 		ledger, gateway, dif int64
 	)
 	err := row.Scan(
 		&d.ID, &d.JobID, &acctID, &entryID, &d.TransactionReference, &dbType, &d.Status,
 		&ledger, &gateway, &dif, &currency,
-		&d.ResolutionNotes, &d.ResolvedBy, &d.Version, &d.CreatedAt,
+		&d.ResolutionNotes, &d.ResolvedBy, &d.Version, &d.CreatedAt, &description,
 	)
 	if err != nil {
 		return d, err
@@ -123,6 +124,9 @@ func scanException(row interface{ Scan(...any) error }) (Discrepancy, error) {
 	d.GatewayAmount = clients.Money{Amount: gateway, Currency: currency}
 	d.DifferenceAmount = clients.Money{Amount: dif, Currency: currency}
 	d.Description = fmt.Sprintf("%s: expected %d %s, actual %d", dbType, ledger, currency, gateway)
+	if description.String != "" {
+		d.Description = description.String
+	}
 	d.CreatedAt = d.CreatedAt.UTC()
 	return d, nil
 }
@@ -130,7 +134,7 @@ func scanException(row interface{ Scan(...any) error }) (Discrepancy, error) {
 const exceptionSelectColumns = `
 	id::text, COALESCE(job_id::text, ''), account_id::text, entry_id::text, reference_id::text,
 	discrepancy_type, status, expected_amount, actual_amount, difference_amount, currency,
-	resolution_notes, resolved_by, version, created_at`
+	resolution_notes, resolved_by, version, created_at, description`
 
 // ListExceptionsHandler serves GET /api/v1/exceptions (GEN-09).
 func (s *Server) ListExceptionsHandler(w http.ResponseWriter, r *http.Request) {
@@ -328,9 +332,21 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 				`, id).Scan(&approvedAdjustment); err != nil {
 					return nil, err
 				}
-				if approvedAdjustment && postingRef == "" {
-					return nil, conflictError("Posting Reference Required",
-						fmt.Sprintf("Exception %s has an approved LEDGER_ADJUSTMENT. Provide posting_reference confirming the posted ledger entry before closing.", id))
+				if approvedAdjustment {
+					// Only a UUID was checked against S2 above; free text proves nothing.
+					ref, err := uuid.Parse(postingRef)
+					var isOriginal bool
+					if err == nil {
+						if err := tx.QueryRowContext(ctx,
+							`SELECT COALESCE(entry_id = $2, FALSE) FROM exceptions WHERE id = $1`,
+							id, ref.String()).Scan(&isOriginal); err != nil {
+							return nil, err
+						}
+					}
+					if err != nil || isOriginal {
+						return nil, conflictError("Posting Reference Required",
+							fmt.Sprintf("Exception %s has an approved LEDGER_ADJUSTMENT. posting_reference must be the S2 entry id of the correcting entry.", id))
+					}
 				}
 			}
 			notes := req.Notes
@@ -351,19 +367,6 @@ func (s *Server) GetAccountExceptionsHandler(w http.ResponseWriter, r *http.Requ
 	accountUUID, err := uuid.Parse(idStr)
 	if err != nil {
 		WriteProblem(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Validation Error", "Account id must be a UUID")
-		return
-	}
-	var accountExists bool
-	err = s.DB.QueryRowContext(r.Context(),
-		`SELECT EXISTS(SELECT 1 FROM bank_accounts WHERE account_id = $1)
-		 OR EXISTS(SELECT 1 FROM exceptions WHERE account_id = $1)`, accountUUID).Scan(&accountExists)
-	if err != nil {
-		writeDBError(w, r, s.serviceName(), err, "Database Error")
-		return
-	}
-	if !accountExists {
-		WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Account Not Found",
-			fmt.Sprintf("Account %s was not found in bank records", accountUUID.String()))
 		return
 	}
 	rows, err := s.DB.QueryContext(r.Context(), `
