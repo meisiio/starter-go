@@ -265,10 +265,12 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 			"posting_reference must be at most 128 characters and contain no NUL character")
 		return
 	}
-	// Verify posting_reference against S2 before opening the DB transaction.
+	// Fetch the posting_reference entry from S2 before opening the DB transaction.
+	var proof *clients.JournalEntryDto
 	if targetStatus == "RESOLVED" && postingRef != "" && s.S2Client != nil {
 		if entryUUID, err := uuid.Parse(postingRef); err == nil {
-			if _, err := s.S2Client.FetchJournalEntry(r.Context(), entryUUID.String()); err != nil {
+			entry, err := s.S2Client.FetchJournalEntry(r.Context(), entryUUID.String())
+			if err != nil {
 				var pe *clients.S2ProblemError
 				if errors.As(err, &pe) && pe.StatusCode == http.StatusNotFound {
 					WriteProblem(w, r, http.StatusConflict, "CONFLICT", "Posting Entry Not Found",
@@ -278,6 +280,7 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 				writeUpstreamError(w, r, s.serviceName(), "S2-LDG", err)
 				return
 			}
+			proof = entry
 		}
 	}
 	s.runIdempotent(w, r, "PATCH /api/v1/exceptions/"+id+"/resolve", raw, http.StatusOK,
@@ -323,16 +326,16 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 					return nil, conflictError("Reversal Not Executed",
 						fmt.Sprintf("Exception %s has an approved LEDGER_REVERSAL that has not been executed in S2. Execute it or dismiss the case instead.", id))
 				}
-				var approvedAdjustment bool
-				if err := tx.QueryRowContext(ctx, `
-					SELECT EXISTS(
-						SELECT 1 FROM correction_proposals
-						WHERE exception_id = $1 AND action_type = 'LEDGER_ADJUSTMENT' AND status = 'APPROVED'
-					)
-				`, id).Scan(&approvedAdjustment); err != nil {
+				var approvedAmount int64
+				err := tx.QueryRowContext(ctx, `
+					SELECT amount FROM correction_proposals
+					WHERE exception_id = $1 AND action_type = 'LEDGER_ADJUSTMENT' AND status = 'APPROVED'
+					ORDER BY decided_at DESC LIMIT 1
+				`, id).Scan(&approvedAmount)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return nil, err
 				}
-				if approvedAdjustment {
+				if err == nil {
 					// Only a UUID was checked against S2 above; free text proves nothing.
 					ref, err := uuid.Parse(postingRef)
 					var isOriginal bool
@@ -346,6 +349,19 @@ func (s *Server) ResolveExceptionHandler(w http.ResponseWriter, r *http.Request)
 					if err != nil || isOriginal {
 						return nil, conflictError("Posting Reference Required",
 							fmt.Sprintf("Exception %s has an approved LEDGER_ADJUSTMENT. posting_reference must be the S2 entry id of the correcting entry.", id))
+					}
+					// Fail closed: without the entry from S2 there is nothing to verify.
+					if proof == nil {
+						return nil, conflictError("Posting Entry Not Verified",
+							"The posting_reference entry could not be read from S2")
+					}
+					if proof.IsReversed {
+						return nil, conflictError("Posting Entry Reversed",
+							fmt.Sprintf("Ledger entry %s has been reversed in S2 and no longer proves the adjustment", ref))
+					}
+					if got := proof.DebitTotal(); got != approvedAmount {
+						return nil, conflictError("Amount Mismatch",
+							fmt.Sprintf("Ledger entry %s has a debit total of %d IRR, but the approved adjustment is %d IRR", ref, got, approvedAmount))
 					}
 				}
 			}
