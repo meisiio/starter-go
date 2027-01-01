@@ -32,7 +32,7 @@
 
 ## ۴. باگی که با Agent درست شد
 
-<!-- TODO (@HoseinMortezaei): لینک PR باگ بخش ۳ و docs/postmortem.md و تجربه‌ی واقعی کار با Agent را پر کنید. -->
+بستن مغایرت با `LEDGER_ADJUSTMENT` تأییدشده، سند S2 با مبلغ نادرست یا معکوس‌شده را هم می‌پذیرفت.
 
-- Pull Request: `TODO (@HoseinMortezaei)` · Postmortem: [`docs/postmortem.md`](../postmortem.md)
-- Agent کجا کمک کرد و کجا اشتباه کرد (دو سه جمله): `TODO (@HoseinMortezaei)`
+- Pull Request: TODO: لینک PR · Postmortem: [`docs/postmortem.md`](../postmortem.md) (همراه همان PR)
+- Agent کجا کمک کرد و کجا اشتباه کرد: آزمون قرمز، اصلاح و پیش‌نویس postmortem را نوشت و آزمون‌ها را با PostgreSQL اجرا کرد. نتوانست تأیید کند S2 واقعی `is_reversed` را برمی‌گرداند؛ این بخش فقط با S2 جعلی آزموده شده است.
