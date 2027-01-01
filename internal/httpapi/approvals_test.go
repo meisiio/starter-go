@@ -22,6 +22,7 @@ type s2Fake struct {
 	debit    int64
 	notFound bool
 	down     bool
+	reversed bool
 	reverses atomic.Int32
 	lastRev  struct {
 		sync.Mutex
@@ -46,6 +47,7 @@ func newS2Fake(t *testing.T, debit int64) *s2Fake {
 		half := f.debit / 2
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": r.PathValue("id"), "entry_type": "TRANSFER_INTERNAL",
+			"is_reversed":  f.reversed,
 			"total_amount": map[string]any{"amount": f.debit, "currency": "IRR"},
 			"lines": []map[string]any{
 				{"line_no": 1, "account_id": "a", "direction": "DEBIT", "amount": half},
