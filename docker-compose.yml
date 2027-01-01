@@ -29,6 +29,12 @@ services:
       timeout: 5s
       retries: 20
 
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
+    container_name: labbank-jaeger
+    ports:
+      - "16686:16686" # UI: http://localhost:16686
+
   # Local neighbor stubs for Session 9/10 scenarios (configured with 10 discrepancies by default).
   s2-stub:
     build: ./stubs
@@ -101,6 +107,12 @@ services:
       RECONCILIATION_GRACE_MINUTES: ${RECONCILIATION_GRACE_MINUTES:-15}
       STALE_TRANSFER_THRESHOLD_MINUTES: ${STALE_TRANSFER_THRESHOLD_MINUTES:-120}
       NIGHTLY_RECONCILIATION_ENABLED: ${NIGHTLY_RECONCILIATION_ENABLED:-true}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-reconciliation}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-http/protobuf}
+      OTEL_PROPAGATORS: ${OTEL_PROPAGATORS:-tracecontext,baggage}
+      OTEL_METRICS_EXPORTER: ${OTEL_METRICS_EXPORTER:-none}
+      OTEL_LOGS_EXPORTER: ${OTEL_LOGS_EXPORTER:-none}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -147,6 +159,12 @@ services:
       RECONCILIATION_GRACE_MINUTES: ${RECONCILIATION_GRACE_MINUTES:-15}
       STALE_TRANSFER_THRESHOLD_MINUTES: ${STALE_TRANSFER_THRESHOLD_MINUTES:-120}
       NIGHTLY_RECONCILIATION_ENABLED: ${NIGHTLY_RECONCILIATION_ENABLED:-true}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-reconciliation}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-http/protobuf}
+      OTEL_PROPAGATORS: ${OTEL_PROPAGATORS:-tracecontext,baggage}
+      OTEL_METRICS_EXPORTER: ${OTEL_METRICS_EXPORTER:-none}
+      OTEL_LOGS_EXPORTER: ${OTEL_LOGS_EXPORTER:-none}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

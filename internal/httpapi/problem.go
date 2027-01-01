@@ -83,14 +83,14 @@ func writeDBError(w http.ResponseWriter, r *http.Request, serviceName string, er
 		WriteProblem(w, r, http.StatusConflict, "CONFLICT", "Concurrent Modification Conflict",
 			"Another request modified this resource at the same time. Please reload and retry.")
 	default:
-		logging.LogJSON("ERROR", serviceName, correlationID(r), "database error", map[string]any{"error": err.Error()})
+		logging.LogJSONContext(r.Context(), "ERROR", serviceName, correlationID(r), "database error", map[string]any{"error": err.Error()})
 		WriteProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", fallbackTitle, "The request could not be processed")
 	}
 }
 
 // writeUpstreamError maps upstream timeout/unavailability errors without exposing internal URLs.
 func writeUpstreamError(w http.ResponseWriter, r *http.Request, serviceName, upstream string, err error) {
-	logging.LogJSON("WARN", serviceName, correlationID(r), "upstream request failed",
+	logging.LogJSONContext(r.Context(), "WARN", serviceName, correlationID(r), "upstream request failed",
 		map[string]any{"destination": upstream, "error": err.Error()})
 	if errors.Is(err, clients.ErrUpstreamTimeout) {
 		WriteProblem(w, r, http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream Timeout",
