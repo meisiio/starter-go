@@ -350,7 +350,7 @@ func (s *Server) ExecuteApprovalHandler(w http.ResponseWriter, r *http.Request) 
 			    updated_at = NOW()
 			WHERE id = $1 AND status IN ('OPEN', 'UNDER_REVIEW')
 		`, a.CaseID, note, actor); err != nil {
-			logging.LogJSON("ERROR", s.serviceName(), correlationID(r), "reversal posted but case not closed",
+			logging.LogJSONContext(ctx, "ERROR", s.serviceName(), correlationID(r), "reversal posted but case not closed",
 				map[string]any{"approval_id": a.ApprovalID, "case_id": a.CaseID, "error": err.Error()})
 			WriteProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Case Not Closed",
 				"S2 posted the reversal but the case could not be closed. Retry with the same Idempotency-Key.")

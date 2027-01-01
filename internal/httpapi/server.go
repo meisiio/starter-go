@@ -18,6 +18,7 @@ import (
 	"example.com/softwarelab/starter/internal/metrics"
 	"example.com/softwarelab/starter/openapi"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // Server holds HTTP handler dependencies for S6-RCN.
@@ -90,7 +91,7 @@ func (s *Server) authorize(next http.HandlerFunc, allowed ...auth.Role) http.Han
 			if r.Header.Get("Authorization") == "" {
 				reason = "no Authorization header"
 			}
-			logging.LogJSON("WARN", s.serviceName(), correlationID(r), "authentication failed",
+			logging.LogJSONContext(r.Context(), "WARN", s.serviceName(), correlationID(r), "authentication failed",
 				map[string]any{"reason": reason, "method": r.Method, "path": r.URL.Path})
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			WriteProblem(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized", "Valid credentials are required")
@@ -128,7 +129,7 @@ func (s *Server) correlationMiddleware(next http.Handler) http.Handler {
 		rw := &metrics.StatusResponseWriter{ResponseWriter: w, Status: http.StatusOK}
 		next.ServeHTTP(rw, r.WithContext(ctx))
 
-		logging.LogJSON("INFO", s.serviceName(), cid, "HTTP Request completed", map[string]any{
+		logging.LogJSONContext(ctx, "INFO", s.serviceName(), cid, "HTTP Request completed", map[string]any{
 			"method":      r.Method,
 			"path":        r.URL.Path,
 			"status":      rw.Status,
@@ -196,7 +197,7 @@ func (s *Server) ReadinessCheckHandler(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := s.DB.PingContext(ctx); err != nil {
 		WriteProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Database Unavailable", "PostgreSQL is not reachable")
-		logging.LogJSON("WARN", s.serviceName(), correlationID(r), "database ping failed", map[string]any{"error": err.Error()})
+		logging.LogJSONContext(r.Context(), "WARN", s.serviceName(), correlationID(r), "database ping failed", map[string]any{"error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -249,7 +250,12 @@ func (s *Server) Routes() http.Handler {
 	m := metrics.NewHTTPMetrics()
 	mux.HandleFunc("GET /metrics", m.Handler)
 
-	return s.correlationMiddleware(securityHeaders(s.corsMiddleware(m.Middleware(problemFallback(mux)))))
+	handler := s.correlationMiddleware(securityHeaders(s.corsMiddleware(m.Middleware(problemFallback(mux)))))
+	return otelhttp.NewHandler(handler, "S6-RCN",
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + r.URL.Path
+		}),
+	)
 }
 
 func serveSwaggerUI(w http.ResponseWriter, _ *http.Request) {

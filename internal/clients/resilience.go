@@ -15,6 +15,7 @@ import (
 
 	"example.com/softwarelab/starter/internal/logging"
 	"github.com/cenkalti/backoff/v4"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 const (
@@ -144,7 +145,7 @@ func NewPooledHTTPClient(timeout time.Duration) *http.Client {
 		IdleConnTimeout:     90 * time.Second,
 	}
 	return &http.Client{
-		Transport: transport,
+		Transport: otelhttp.NewTransport(transport),
 		Timeout:   timeout,
 	}
 }
@@ -252,7 +253,7 @@ func ResilientDo(
 		resp, err := client.Do(req)
 		if err != nil {
 			resultLabel, wrapped := classifyTransportError(destination, err)
-			logging.LogJSON("WARN", "S6-RCN", cid, "upstream HTTP attempt failed", map[string]any{
+			logging.LogJSONContext(ctx, "WARN", "S6-RCN", cid, "upstream HTTP attempt failed", map[string]any{
 				"destination": destination,
 				"method":      req.Method,
 				"url":         req.URL.String(),
@@ -272,7 +273,7 @@ func ResilientDo(
 		_ = resp.Body.Close()
 		if err != nil {
 			resultLabel, wrapped := classifyTransportError(destination, err)
-			logging.LogJSON("WARN", "S6-RCN", cid, "upstream HTTP read failed", map[string]any{
+			logging.LogJSONContext(ctx, "WARN", "S6-RCN", cid, "upstream HTTP read failed", map[string]any{
 				"destination": destination,
 				"method":      req.Method,
 				"url":         req.URL.String(),
@@ -288,7 +289,7 @@ func ResilientDo(
 		}
 
 		if statusCode < 300 {
-			logging.LogJSON("INFO", "S6-RCN", cid, "upstream HTTP attempt succeeded", map[string]any{
+			logging.LogJSONContext(ctx, "INFO", "S6-RCN", cid, "upstream HTTP attempt succeeded", map[string]any{
 				"destination": destination,
 				"method":      req.Method,
 				"url":         req.URL.String(),
@@ -300,7 +301,7 @@ func ResilientDo(
 		}
 
 		probErr := parseUpstreamProblemError(destination, statusCode, bodyBytes)
-		logging.LogJSON("WARN", "S6-RCN", cid, "upstream HTTP attempt returned error status", map[string]any{
+		logging.LogJSONContext(ctx, "WARN", "S6-RCN", cid, "upstream HTTP attempt returned error status", map[string]any{
 			"destination": destination,
 			"method":      req.Method,
 			"url":         req.URL.String(),

@@ -183,7 +183,7 @@ func (s *Server) ExecuteReconciliationRun(
 			s2OK = false
 			failedN++
 			firstErr, firstSrc = s2Err, "S2-LDG"
-			logging.LogJSON("WARN", s.serviceName(), cid, "reconciliation source S2 unavailable", map[string]any{"error": s2Err.Error()})
+			logging.LogJSONContext(ctx, "WARN", s.serviceName(), cid, "reconciliation source S2 unavailable", map[string]any{"error": s2Err.Error()})
 		}
 	}
 	if s.S3Client != nil {
@@ -194,7 +194,7 @@ func (s *Server) ExecuteReconciliationRun(
 			if firstErr == nil {
 				firstErr, firstSrc = s3Err, "S3-PAY"
 			}
-			logging.LogJSON("WARN", s.serviceName(), cid, "reconciliation source S3 unavailable", map[string]any{"error": s3Err.Error()})
+			logging.LogJSONContext(ctx, "WARN", s.serviceName(), cid, "reconciliation source S3 unavailable", map[string]any{"error": s3Err.Error()})
 		}
 	}
 	if needS5 {
@@ -205,11 +205,11 @@ func (s *Server) ExecuteReconciliationRun(
 			if firstErr == nil {
 				firstErr, firstSrc = s5Err, "S5-STL"
 			}
-			logging.LogJSON("WARN", s.serviceName(), cid, "reconciliation source S5 unavailable; continuing with PARTIAL status", map[string]any{"error": s5Err.Error()})
+			logging.LogJSONContext(ctx, "WARN", s.serviceName(), cid, "reconciliation source S5 unavailable; continuing with PARTIAL status", map[string]any{"error": s5Err.Error()})
 		}
 	}
 
-	logging.LogJSON("INFO", s.serviceName(), cid, "reconciliation sources fetched", map[string]any{
+	logging.LogJSONContext(ctx, "INFO", s.serviceName(), cid, "reconciliation sources fetched", map[string]any{
 		"scope": scope, "s2_ms": s2Took.Milliseconds(), "s3_ms": s3Took.Milliseconds(),
 		"s5_ms": s5Took.Milliseconds(), "fetch_wall_ms": time.Since(fetchStart).Milliseconds(),
 	})
@@ -398,7 +398,7 @@ func (s *Server) ExecuteReconciliationRun(
 		return nil, replayedResp, "", nil
 	}
 
-	logging.LogJSON("INFO", s.serviceName(), cid, "reconciliation run committed", map[string]any{
+	logging.LogJSONContext(ctx, "INFO", s.serviceName(), cid, "reconciliation run committed", map[string]any{
 		"job_id": finalJob.ID, "status": finalJob.Status, "scope": scope,
 		"matched_count": finalJob.MatchedCount, "discrepancy_count": finalJob.DiscrepancyCount,
 		"deferred_count": outcome.DeferredCount, "auto_closed": autoClosed, "outbox_events_sent": newEventsCount,

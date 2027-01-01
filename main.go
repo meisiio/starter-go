@@ -28,6 +28,7 @@ import (
 	"example.com/softwarelab/starter/internal/migrations"
 	"example.com/softwarelab/starter/internal/scheduler"
 	"example.com/softwarelab/starter/internal/store"
+	"example.com/softwarelab/starter/internal/tracing"
 	_ "github.com/lib/pq"
 )
 
@@ -76,6 +77,17 @@ func main() {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
+
+	shutdownTracing, err := tracing.Init(bgCtx, cfg.ServiceName)
+	if err != nil {
+		logging.LogJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("OpenTelemetry tracing init failed, continuing without exporter: %v", err), nil)
+	} else {
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = shutdownTracing(shutCtx)
+		}()
+	}
 
 	if err := migrations.Run(bgCtx, db); err != nil {
 		logging.LogJSON("WARN", cfg.ServiceName, "", fmt.Sprintf("DB migration failed, retrying in background: %v", err), nil)
