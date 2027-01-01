@@ -1,5 +1,5 @@
 # Postmortem: بسته شدن مغایرت با سند اصلاحی نادرست
-
+- **تاریخ و نویسندگان:** ۱۱ دی ۱۴۰۵ — @HoseinMortezaei
 - **بازخورد مربوط:** [فیدبک PR #23، مورد ۴ از «باگ‌های داخل سرویس»](https://github.com/AUT-SE1/labbank-platform/pull/23#issuecomment-8102759872)
 - **اصلاح:** https://github.com/meisiio/starter-go/pull/27
 
