@@ -30,3 +30,15 @@ func TestResolveRejectsWrongAdjustmentProof(t *testing.T) {
 		})
 	}
 }
+
+// Without an S2 client the proof cannot be checked, so the case must stay open.
+func TestResolveAdjustmentFailsClosedWithoutS2(t *testing.T) {
+	srv, h := approvalsServer(t, newS2Fake(t, adjustmentAmt))
+	p := propose(t, h, openSeedID, "ali")
+	wantStatus(t, call(h, "POST", "/api/v1/correction-proposals/"+p.ID+"/approve", "", decision("sara")), http.StatusOK)
+	srv.S2Client = nil
+
+	assertProblem(t, call(h, "PATCH", "/api/v1/exceptions/"+openSeedID+"/resolve", "",
+		`{"action":"RESOLVED","notes":"posted manually","operator_username":"ali","posting_reference":"0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c99"}`),
+		http.StatusConflict, "CONFLICT")
+}

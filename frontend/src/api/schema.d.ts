@@ -694,7 +694,7 @@ export interface components {
              */
             version?: number;
             /**
-             * @description Optional ledger entry UUID or external posting reference confirming the correction was posted. Required when resolving an exception that has an approved LEDGER_ADJUSTMENT proposal.
+             * @description Optional ledger entry UUID or external posting reference confirming the correction was posted. Required when resolving an exception that has an approved LEDGER_ADJUSTMENT proposal. In that case the S2 entry must not be reversed and its debit total must equal the approved amount, otherwise the response is 409.
              * @example 0192a7e4-6b1d-7c3e-9a41-2f5d8e0b7c99
              */
             posting_reference?: string;
